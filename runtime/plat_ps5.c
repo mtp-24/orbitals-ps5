@@ -472,7 +472,7 @@ void plat_message(const char* text, int error, int wait){
 
 /* ======================================================= profiler stubs */
 
-void plat_prof_start(int boot){ (void)boot; }
+/* plat_prof_start: prof_ps5.c */
 
 /* ======================================================= thread sampling
    SIGPROF-based, same approach as the POSIX build. On PS5's FreeBSD the

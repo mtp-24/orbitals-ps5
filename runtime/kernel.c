@@ -1066,6 +1066,12 @@ static int host_to_guest(u64 rip, u64* ga, u64* off){
   u64 best=0, g=0; for(u32 i=0;i<g_mod->nentries;i++){ u64 f=(u64)(uintptr_t)g_mod->entry_fn[i]; if(f<=rip && f>best){ best=f; g=g_mod->entry_addr[i]; } }
   if(!best) return 0; *ga=g; *off=rip-best; return 1; }
 
+/* the sampling profiler's view of the threads (prof_ps5.c): the table, and a thread's host pc under the stall sampler's lock */
+int kernel_threads(KThread** out, int max){
+  pm_lock(&g_klock); int n= g_nthreads<max? g_nthreads : max; memcpy(out,g_threads,(size_t)n*sizeof *out); pm_unlock(&g_klock); return n; }
+int kernel_thread_pc(KThread* t, u64* pc){
+  host_lock(); void* h=__atomic_load_n(&t->host,__ATOMIC_ACQUIRE); int ok= h && plat_thread_pc(h,pc); host_unlock(); return ok; }
+
 static void sample_thread(KThread* t){
   { static int off=-1; if(off<0) off=getenv("SWR_NO_SAMPLER")!=NULL; if(off) return; }   /* SWR_NO_SAMPLER=1: stall reports without the pc samples */
   host_lock(); void* h=__atomic_load_n(&t->host,__ATOMIC_ACQUIRE); if(!h){ host_unlock(); return; }
