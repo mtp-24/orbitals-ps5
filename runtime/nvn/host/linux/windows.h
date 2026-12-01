@@ -57,7 +57,66 @@ typedef union { struct { DWORD LowPart; LONG HighPart; }; LONGLONG QuadPart; } L
 typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
 typedef struct { LONG left, top, right, bottom; } RECT;
 
-/* locks and condition variables: a pthread mutex is an SRW lock taken exclusively */
+/* locks and condition variables */
+#ifdef __PS5__
+/* The console: an SRW lock is one 32-bit word (bit 31 a writer, the low bits the readers) and a condition variable a sequence
+   word. The uncontended path is one compare-and-swap inline; a contended one spins a little, then sleeps on the word with the
+   kernel's wait-on-value (_umtx_op, FreeBSD's futex), so no libkernel call is made unless a thread really waits. The pthread
+   mutex they were before made every shared acquire exclusive and every acquire a call into libkernel: the NVN translation
+   thread takes the pool table's lock several times a draw. The waiter count makes a release wake only when someone sleeps. */
+int _umtx_op(void* obj, int op, unsigned long val, void* uaddr, void* uaddr2);
+enum { SWR_UMTX_WAIT_UINT_PRIVATE = 15, SWR_UMTX_WAKE_PRIVATE = 16, SWR_SRW_W = (int)0x80000000u };
+typedef struct { uint32_t s, waiters; } SRWLOCK; typedef SRWLOCK* PSRWLOCK;
+#define SRWLOCK_INIT {0,0}
+static inline void swr_umtx_wait(uint32_t* w, uint32_t v, const struct timespec* rel){
+  _umtx_op(w,SWR_UMTX_WAIT_UINT_PRIVATE,v,rel? (void*)(uintptr_t)sizeof *rel : NULL,(void*)rel); }
+static inline void swr_umtx_wake(uint32_t* w, int n){ _umtx_op(w,SWR_UMTX_WAKE_PRIVATE,(unsigned long)n,NULL,NULL); }
+static inline void InitializeSRWLock(SRWLOCK* l){ __atomic_store_n(&l->s,0,__ATOMIC_RELEASE); __atomic_store_n(&l->waiters,0,__ATOMIC_RELEASE); }
+/* the slow path of both acquires: spin, then sleep while the word holds what made the acquire fail */
+static inline void swr_srw_wait(SRWLOCK* l, int shared){
+  for(int spin=0;;spin++){
+    uint32_t s=__atomic_load_n(&l->s,__ATOMIC_RELAXED);
+    if(shared? !(s&(uint32_t)SWR_SRW_W) : !s){
+      if(__atomic_compare_exchange_n(&l->s,&s,shared? s+1 : (uint32_t)SWR_SRW_W,1,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) return;
+      continue; }
+    if(spin<64){ __builtin_ia32_pause(); continue; }
+    __atomic_add_fetch(&l->waiters,1,__ATOMIC_SEQ_CST);
+    s=__atomic_load_n(&l->s,__ATOMIC_SEQ_CST);
+    if(shared? (s&(uint32_t)SWR_SRW_W) : s) swr_umtx_wait(&l->s,s,NULL);
+    __atomic_sub_fetch(&l->waiters,1,__ATOMIC_SEQ_CST);
+    spin=0; } }
+static inline void AcquireSRWLockExclusive(SRWLOCK* l){
+  uint32_t z=0; if(!__atomic_compare_exchange_n(&l->s,&z,(uint32_t)SWR_SRW_W,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) swr_srw_wait(l,0); }
+static inline void ReleaseSRWLockExclusive(SRWLOCK* l){
+  __atomic_store_n(&l->s,0,__ATOMIC_SEQ_CST);
+  if(__atomic_load_n(&l->waiters,__ATOMIC_SEQ_CST)) swr_umtx_wake(&l->s,0x7fffffff); }
+static inline BOOL TryAcquireSRWLockExclusive(SRWLOCK* l){
+  uint32_t z=0; return __atomic_compare_exchange_n(&l->s,&z,(uint32_t)SWR_SRW_W,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED); }
+static inline void AcquireSRWLockShared(SRWLOCK* l){
+  uint32_t s=__atomic_load_n(&l->s,__ATOMIC_RELAXED);
+  if(s&(uint32_t)SWR_SRW_W || !__atomic_compare_exchange_n(&l->s,&s,s+1,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) swr_srw_wait(l,1); }
+static inline void ReleaseSRWLockShared(SRWLOCK* l){
+  if(__atomic_sub_fetch(&l->s,1,__ATOMIC_SEQ_CST)==0 && __atomic_load_n(&l->waiters,__ATOMIC_SEQ_CST)) swr_umtx_wake(&l->s,0x7fffffff); }
+typedef struct { uint32_t seq; } CONDITION_VARIABLE;
+#define CONDITION_VARIABLE_INIT {0}
+#define CONDITION_VARIABLE_LOCKMODE_SHARED 0x1
+static inline void InitializeConditionVariable(CONDITION_VARIABLE* c){ __atomic_store_n(&c->seq,0,__ATOMIC_RELEASE); }
+static inline void WakeConditionVariable(CONDITION_VARIABLE* c){ __atomic_add_fetch(&c->seq,1,__ATOMIC_SEQ_CST); swr_umtx_wake(&c->seq,1); }
+static inline void WakeAllConditionVariable(CONDITION_VARIABLE* c){ __atomic_add_fetch(&c->seq,1,__ATOMIC_SEQ_CST); swr_umtx_wake(&c->seq,0x7fffffff); }
+/* the sequence is read under the lock, so a wake after the release changes it and the wait returns at once */
+static inline BOOL SleepConditionVariableSRW(CONDITION_VARIABLE* c, SRWLOCK* l, DWORD ms, ULONG flags){
+  int shared= flags&CONDITION_VARIABLE_LOCKMODE_SHARED;
+  uint32_t seq=__atomic_load_n(&c->seq,__ATOMIC_SEQ_CST);
+  struct timespec t={0,0}, t0={0,0}; if(ms!=INFINITE){ t.tv_sec=ms/1000; t.tv_nsec=(long)(ms%1000)*1000000L; clock_gettime(CLOCK_MONOTONIC,&t0); }
+  if(shared) ReleaseSRWLockShared(l); else ReleaseSRWLockExclusive(l);
+  swr_umtx_wait(&c->seq,seq,ms==INFINITE? NULL : &t);
+  if(shared) AcquireSRWLockShared(l); else AcquireSRWLockExclusive(l);
+  if(ms!=INFINITE && __atomic_load_n(&c->seq,__ATOMIC_SEQ_CST)==seq){
+    struct timespec t1; clock_gettime(CLOCK_MONOTONIC,&t1);
+    if((t1.tv_sec-t0.tv_sec)*1000+(t1.tv_nsec-t0.tv_nsec)/1000000>=(long)ms){ errno=ETIMEDOUT; return FALSE; } }
+  return TRUE; }
+#else
+/* a pthread mutex is an SRW lock taken exclusively */
 typedef pthread_mutex_t SRWLOCK; typedef SRWLOCK* PSRWLOCK;
 #define SRWLOCK_INIT PTHREAD_MUTEX_INITIALIZER
 static inline void InitializeSRWLock(SRWLOCK* l){ pthread_mutex_init(l,NULL); }
@@ -76,6 +135,7 @@ static inline BOOL SleepConditionVariableSRW(CONDITION_VARIABLE* c, SRWLOCK* l, 
   if(ms==INFINITE){ pthread_cond_wait(c,l); return TRUE; }
   struct timespec t; clock_gettime(CLOCK_REALTIME,&t); t.tv_sec+=ms/1000; t.tv_nsec+=(long)(ms%1000)*1000000L; if(t.tv_nsec>=1000000000L){ t.tv_sec++; t.tv_nsec-=1000000000L; }
   int r=pthread_cond_timedwait(c,l,&t); if(r==ETIMEDOUT){ errno=ETIMEDOUT; return FALSE; } return TRUE; }
+#endif
 #define ERROR_TIMEOUT 1460
 
 typedef struct { volatile int state; pthread_mutex_t m; } INIT_ONCE;

@@ -1,0 +1,61 @@
+--- a/src/util/os_time.c
++++ b/src/util/os_time.c
+@@ -53,6 +53,50 @@
+ #endif
+ 
+ 
++#if defined(__PROSPERO__)
++/* The PlayStation 5: from the time stamp counter (invariant on its Zen 2), on the monotonic clock's scale from the first
++ * read. timespec_get is a system call there, and the PS5 winsys's waits read the time on every pass of their loops: in
++ * Orbitals' NVN translation thread, 12% of its samples were in this clock. */
++uint64_t sceKernelGetTscFrequency(void);
++static int64_t os_time_tsc_base_ns;
++static uint64_t os_time_tsc_base, os_time_tsc_mul;   /* ns per tick << 40 */
++static int os_time_tsc_state;   /* 0 not yet, 1 being set up, 2 ready, 3 no counter frequency */
++
++static inline uint64_t
++os_time_rdtsc(void)
++{
++   uint32_t lo, hi;
++   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
++   return ((uint64_t)hi << 32) | lo;
++}
++
++int64_t
++os_time_get_nano(void)
++{
++   int state = __atomic_load_n(&os_time_tsc_state, __ATOMIC_ACQUIRE);
++   if (state != 2) {
++      if (state == 0 && __atomic_compare_exchange_n(&os_time_tsc_state, &state, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++         const uint64_t hz = sceKernelGetTscFrequency();
++         struct timespec ts;
++         timespec_get(&ts, TIME_MONOTONIC);
++         os_time_tsc_base_ns = ts.tv_nsec + ts.tv_sec*INT64_C(1000000000);
++         os_time_tsc_base = os_time_rdtsc();
++         if (hz)
++            os_time_tsc_mul = (uint64_t)(((__uint128_t)1000000000ull << 40) / hz);
++         state = hz ? 2 : 3;
++         __atomic_store_n(&os_time_tsc_state, state, __ATOMIC_RELEASE);
++      }
++      if (state != 2) {   /* no counter, or another thread is setting it up */
++         struct timespec ts;
++         timespec_get(&ts, TIME_MONOTONIC);
++         return ts.tv_nsec + ts.tv_sec*INT64_C(1000000000);
++      }
++   }
++   const uint64_t c = os_time_rdtsc();
++   const uint64_t d = c > os_time_tsc_base ? c - os_time_tsc_base : 0;
++   return os_time_tsc_base_ns + (int64_t)(((__uint128_t)d * os_time_tsc_mul) >> 40);
++}
++#else
+ int64_t
+ os_time_get_nano(void)
+ {
+@@ -60,6 +104,7 @@
+    timespec_get(&ts, TIME_MONOTONIC);
+    return ts.tv_nsec + ts.tv_sec*INT64_C(1000000000);
+ }
++#endif
+ 
+ void
+ os_time_nanosleep_until(int64_t deadline)

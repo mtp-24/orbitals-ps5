@@ -153,11 +153,16 @@ def radv(env: dict[str, str]) -> None:
     if not (src / ".revision").is_file() or not (work / "build.ninja").is_file():
         subprocess.run(["bash", "tools/build-radv.sh", "release"], cwd=VULKAN, env=env, check=True)
     if not marker.is_file() or marker.read_text().strip() != patch_digest():
+        # -f: no questions. Without it macOS patch answers its own "Unreversed patch detected! Ignore -R?" with yes, so the
+        # reverse dry run of a patch not applied succeeded and every patch counted as applied: none ever was
+        def dry(*flags: str) -> bool:
+            return subprocess.run(["patch", "-d", str(src), "-p1", "-f", "--dry-run", "-s", *flags, "-i", str(patch)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
         for patch in sorted(PATCHES.glob("*.patch")):
-            applied = subprocess.run(["patch", "-d", str(src), "-p1", "-R", "--dry-run", "--silent", "-i", str(patch)],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-            if not applied:
-                subprocess.run(["patch", "-d", str(src), "-p1", "-N", "--batch", "-i", str(patch)], check=True)
+            if dry("-N"):
+                subprocess.run(["patch", "-d", str(src), "-p1", "-f", "-N", "-i", str(patch)], check=True)
+            elif not dry("-R"):
+                sys.exit(f"{patch.name} neither applies to {src} nor is in it")
         marker.write_text(patch_digest() + "\n")
     subprocess.run(["ninja", "-C", str(work), "src/amd/vulkan/libvulkan_radeon.a"], env=env, check=True)
     RADV_ARCHIVE.parent.mkdir(parents=True, exist_ok=True)

@@ -274,9 +274,24 @@ void plat_thread_high_priority(void){
 
 /* ======================================================= time */
 
-u64 plat_ns(void){
+/* The monotonic clock from the time stamp counter (invariant on the console's Zen 2), on CLOCK_MONOTONIC's scale from the
+   first read: clock_gettime is a system call there, and the runtime reads the time tens of thousands of times a frame (the
+   NVN layer's timing, plat_now_ns). MKW Pit Stop's PS5 clock is the same (ps5_loader_io.c plat_now_ns) */
+u64 sceKernelGetTscFrequency(void);
+static u64 g_tsc_base_ns, g_tsc_base, g_tsc_mul;   /* ns per tick << 40 */
+static pthread_once_t g_tsc_once=PTHREAD_ONCE_INIT;
+static inline u64 read_tsc(void){ u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((u64)hi<<32)|lo; }
+static void tsc_init(void){
+  u64 hz=sceKernelGetTscFrequency();
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts);
-  return (u64)ts.tv_sec*1000000000ull+ts.tv_nsec;
+  g_tsc_base_ns=(u64)ts.tv_sec*1000000000ull+ts.tv_nsec; g_tsc_base=read_tsc();
+  if(hz) __atomic_store_n(&g_tsc_mul,(u64)(((__uint128_t)1000000000ull<<40)/hz),__ATOMIC_RELEASE); }
+u64 plat_ns(void){
+  pthread_once(&g_tsc_once,tsc_init);
+  u64 mul=__atomic_load_n(&g_tsc_mul,__ATOMIC_ACQUIRE);
+  if(!mul){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return (u64)ts.tv_sec*1000000000ull+ts.tv_nsec; }
+  u64 c=read_tsc(), d= c>g_tsc_base? c-g_tsc_base : 0;
+  return g_tsc_base_ns+(u64)(((__uint128_t)d*mul)>>40);
 }
 
 u64 plat_thread_cpu_ns(void){
@@ -487,18 +502,29 @@ void plat_message(const char* text, int error, int wait){
    signal context gives the interrupted PC from uc_mcontext.mc_rip. */
 
 typedef struct { pthread_t t; } HostThread;
-static volatile u64 g_samp_pc;
+static volatile u64 g_samp_pc, g_samp_caller;
+/* each request has a number the handler gives back with its answer: a late answer to a request that timed out (its post
+   left on the semaphore) is not taken for the next thread's */
+static volatile u64 g_samp_req, g_samp_ack; static pthread_t g_samp_target;   /* only the asked thread answers */
 static sem_t g_samp_sem;
+extern char __ehdr_start[];   /* lld: the title's image; its code ends before its data (g_samp_pc) */
 static int g_samp_init;
 static pthread_mutex_t g_samp_lk=PTHREAD_MUTEX_INITIALIZER;
 
 static void samp_handler(int s, siginfo_t* si, void* uc){
   (void)s; (void)si;
+  if(!pthread_equal(pthread_self(),__atomic_load_n(&g_samp_target,__ATOMIC_ACQUIRE))){ sem_post(&g_samp_sem); return; }   /* a late signal */
 #if defined(__x86_64__)
   g_samp_pc=(u64)((ucontext_t*)uc)->uc_mcontext.mc_rip;
+  /* the profiler's caller: the first word of the interrupted stack that points into the title's code, the runtime function a
+     sample in a system library (a lock, a wait, a system call) came from. A heuristic (a stale return address can stand
+     first); 32 words, which a waiting thread's stack always has above it */
+  { const u64* sp=(const u64*)(uintptr_t)((ucontext_t*)uc)->uc_mcontext.mc_rsp; u64 lo=(u64)(uintptr_t)__ehdr_start, hi=(u64)(uintptr_t)&g_samp_pc;
+    g_samp_caller=0; for(int i=0;i<32;i++) if(sp[i]>=lo && sp[i]<hi){ g_samp_caller=sp[i]; break; } }
 #else
   (void)uc; g_samp_pc=0;
 #endif
+  __atomic_store_n(&g_samp_ack,__atomic_load_n(&g_samp_req,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);
   sem_post(&g_samp_sem);
 }
 
@@ -508,7 +534,9 @@ void* plat_thread_self(void){
 
 void plat_thread_forget(void* h){ free(h); }
 
-int plat_thread_pc(void* hv, u64* pc){
+int plat_thread_pc_caller(void* hv, u64* pc, u64* caller);
+int plat_thread_pc(void* hv, u64* pc){ u64 c; return plat_thread_pc_caller(hv,pc,&c); }
+int plat_thread_pc_caller(void* hv, u64* pc, u64* caller){
   HostThread* h=hv; if(!h) return 0;
   pthread_mutex_lock(&g_samp_lk);
   if(!g_samp_init){
@@ -519,11 +547,14 @@ int plat_thread_pc(void* hv, u64* pc){
     g_samp_init=1;
   }
   g_samp_pc=0; int ok=0;
+  __atomic_store_n(&g_samp_target,h->t,__ATOMIC_RELEASE);
+  u64 req=__atomic_add_fetch(&g_samp_req,1,__ATOMIC_ACQ_REL);
   if(!pthread_kill(h->t,SIGPROF)){
     struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts);
     ts.tv_nsec+=50000000;
     if(ts.tv_nsec>=1000000000){ ts.tv_sec++; ts.tv_nsec-=1000000000; }
-    if(!sem_timedwait(&g_samp_sem,&ts)){ *pc=g_samp_pc; ok= g_samp_pc!=0; }
+    while(!sem_timedwait(&g_samp_sem,&ts))   /* posts of earlier, timed-out requests are drained */
+      if(__atomic_load_n(&g_samp_ack,__ATOMIC_ACQUIRE)==req){ *pc=g_samp_pc; *caller=g_samp_caller; ok= g_samp_pc!=0; break; }
   }
   pthread_mutex_unlock(&g_samp_lk);
   return ok;

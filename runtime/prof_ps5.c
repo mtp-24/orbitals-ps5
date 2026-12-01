@@ -29,10 +29,44 @@ typedef struct {
   Bucket fn[64];   /* this thread's hottest game functions (a small table: its top few matter) */
 } ThreadCount;
 
-static ThreadCount g_tc[THREADS];   /* (also the end of the title's code for note) */
+static ThreadCount g_tc[THREADS];
+/* the focus thread: a host thread of the runtime the profile follows on its own (the NVN translation thread registers itself:
+   hle_nvn.c aq_main), with its runtime offsets apart */
+static void* g_focus; static ThreadCount g_ftc; static Bucket g_foff[OFFS], g_fwait[OFFS];   /* g_fwait: its waits by runtime caller */
+int plat_thread_pc_caller(void* h, u64* pc, u64* caller);   /* (also the end of the title's code for note) */
 static Bucket g_fn[FUNCS], g_off[OFFS];
 static struct { char name[48]; u32 n; } g_lib[MODS]; static int g_nlib;
 static u64 g_samples;
+
+/* a system module's name for a pc outside the title (dladdr names nothing on the console): libkernel's module info, cached per
+   MB. The info is the PS4's SceKernelModuleInfoEx (its size first, the name at +8); its exact size is not needed, the buffer is
+   larger than either form */
+int sceKernelGetModuleInfoFromAddr(const void* addr, int flags, void* info);
+static struct { u64 mb; char name[40]; } g_where[512];
+static const char* module_of(u64 pc){
+  u64 mb=pc>>20; u32 k=(u32)(mb*2654435761u)&511;
+  if(g_where[k].mb==mb+1) return g_where[k].name;
+  static _Alignas(16) unsigned char info[0x800];
+  memset(info,0,sizeof info); *(u64*)info=0x1A8;
+  const char* name="(no module)";
+  if(!sceKernelGetModuleInfoFromAddr((const void*)(uintptr_t)pc,1,info) && info[8]) name=(const char*)info+8;
+  g_where[k].mb=mb+1; snprintf(g_where[k].name,sizeof g_where[k].name,"%s",name);
+  return g_where[k].name; }
+
+/* libkernel's own functions, by name: a sample inside it counts for the nearest one at or below its pc (dlsym of the names a
+   runtime thread is likely in: a lock, a thread-local, a wait, the clock, a protection change) */
+static const char* const k_kfn[]={"pthread_mutex_lock","pthread_mutex_unlock","pthread_mutex_trylock","pthread_getspecific","pthread_setspecific",
+  "pthread_cond_wait","pthread_cond_timedwait","pthread_cond_signal","pthread_cond_broadcast","pthread_rwlock_rdlock","pthread_rwlock_unlock",
+  "pthread_self","sched_yield","nanosleep","usleep","sceKernelUsleep","_umtx_op","clock_gettime","sceKernelMprotect","mprotect","sem_wait",
+  "sem_post","sem_timedwait","ioctl","sceKernelWaitEqueue","sceKernelReadTsc","sceKernelGetCurrentCpu","scePthreadMutexLock",
+  "scePthreadMutexUnlock","scePthreadGetspecific","__error","sigprocmask","pthread_kill","sceKernelMapDirectMemory","sceKernelQueryMemoryProtection"};
+enum { KFN=sizeof k_kfn/sizeof *k_kfn };
+static u64 g_kaddr[KFN]; static u32 g_kcnt[KFN], g_kother;
+static void kfn_init(void){ for(int i=0;i<KFN;i++){ void* a=dlsym(RTLD_DEFAULT,k_kfn[i]); g_kaddr[i]=(u64)(uintptr_t)a; } }
+static void kfn_note(u64 pc){
+  int best=-1; u64 bd=~0ull;
+  for(int i=0;i<KFN;i++) if(g_kaddr[i] && pc>=g_kaddr[i] && pc-g_kaddr[i]<bd){ bd=pc-g_kaddr[i]; best=i; }
+  if(best>=0 && bd<0x4000) g_kcnt[best]++; else g_kother++; }
 
 static int ent_cmp(const void* a, const void* b){ u64 x=((const Entry*)a)->host, y=((const Entry*)b)->host; return x<y? -1 : x>y; }
 
@@ -52,9 +86,8 @@ static void note(ThreadCount* tc, u64 pc){
   if(g){ tc->game++; count(g_fn,FUNCS,g); count(tc->fn,64,g); return; }
   u64 base=(u64)(uintptr_t)__ehdr_start;
   if(pc>=base && pc<(u64)(uintptr_t)g_tc){ tc->runtime++; count(g_off,OFFS,((pc-base)&~63ull)+1); return; }
-  Dl_info di; const char* mod="(no module name)";
-  if(dladdr((void*)(uintptr_t)pc,&di) && di.dli_fname){ mod=strrchr(di.dli_fname,'/'); mod= mod? mod+1 : di.dli_fname; }
-  if(strstr(mod,"libkernel")){ tc->wait++; return; }
+  const char* mod=module_of(pc);
+  if(strstr(mod,"libkernel")){ tc->wait++; if(tc==&g_ftc) kfn_note(pc); return; }
   tc->other++;
   int i; for(i=0;i<g_nlib && strcmp(g_lib[i].name,mod);i++);
   if(i==g_nlib && g_nlib<MODS){ snprintf(g_lib[i].name,sizeof g_lib[i].name,"%s",mod); g_lib[i].n=0; g_nlib++; }
@@ -67,6 +100,8 @@ static void top(FILE* f, Bucket* t, u32 size, u64 total, int rows, const char* f
     fprintf(f,fmt,100.0*bn/(total? total : 1),(unsigned long long)t[best].key); t[best].n|=0x80000000u; }
   for(u32 s=0;s<size;s++) t[s].n&=0x7FFFFFFFu; }
 
+void plat_prof_add_focus_thread(void* unused){ (void)unused; if(!g_focus) g_focus=plat_thread_self(); }
+
 static void write_window(u64 seconds){
   char path[1200]; snprintf(path,sizeof path,"%sprofile-%04llu.txt",g_exedir,(unsigned long long)seconds);
   FILE* f=fopen(path,"w"); if(!f) return;
@@ -76,6 +111,14 @@ static void write_window(u64 seconds){
     u32 pcs=t->game+t->runtime+t->wait+t->other;
     fprintf(f,"  thread %3llu %-24s running %3.0f%%   game %3.0f%%  runtime %3.0f%%  waits %3.0f%%  other %3.0f%%\n",(unsigned long long)t->id,t->name,
             100.0*t->running/t->ticks,100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1)); }
+  if(g_focus){ ThreadCount* t=&g_ftc; u32 pcs=t->game+t->runtime+t->wait+t->other;
+    fprintf(f,"  focus (nvn translation)            samples %5u   game %3.0f%%  runtime %3.0f%%  waits %3.0f%%  other %3.0f%%\n",pcs,
+            100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1));
+    fprintf(f,"\nfocus thread's runtime (offset + 1, %% of its samples):\n"); top(f,g_foff,OFFS,pcs,40,"  %6.2f%%  +%llx\n");
+    fprintf(f,"\nfocus thread's libkernel samples by the nearest named function (%% of its samples):\n");
+    for(int i=0;i<KFN;i++) if(g_kcnt[i]) fprintf(f,"  %6.2f%%  %s%s\n",100.0*g_kcnt[i]/(pcs? pcs : 1),k_kfn[i],g_kaddr[i]? "" : " (not found)");
+    fprintf(f,"  %6.2f%%  (none named within 16 KB)\n",100.0*g_kother/(pcs? pcs : 1));
+    fprintf(f,"\nfocus thread's waits by runtime caller (return address + 1, %% of its samples):\n"); top(f,g_fwait,OFFS,pcs,30,"  %6.2f%%  +%llx\n"); }
   fprintf(f,"\ngame functions (guest address, %% of all pc samples):\n"); top(f,g_fn,FUNCS,g_samples,40,"  %6.2f%%  %llx\n");
   fprintf(f,"\nruntime (offset in the title + 1, 64-byte buckets, %% of all pc samples):\n"); top(f,g_off,OFFS,g_samples,40,"  %6.2f%%  +%llx\n");
   fprintf(f,"\nother libraries:\n"); for(int i=0;i<g_nlib;i++) fprintf(f,"  %6.2f%%  %s\n",100.0*g_lib[i].n/(g_samples? g_samples : 1),g_lib[i].name);
@@ -98,11 +141,15 @@ static void* prof_thread(void* arg){
       if(t->wait_kind) continue;
       tc->running++;
       u64 pc; if(kernel_thread_pc(t,&pc)) note(tc,pc); }
+    if(g_focus){ u64 pc, caller=0; if(plat_thread_pc_caller(g_focus,&pc,&caller)){ u32 r0=g_ftc.runtime, w0=g_ftc.wait; note(&g_ftc,pc);
+        if(g_ftc.runtime!=r0) count(g_foff,OFFS,((pc-(u64)(uintptr_t)__ehdr_start)&~63ull)+1);
+        else if(g_ftc.wait!=w0 && caller) count(g_fwait,OFFS,((caller-(u64)(uintptr_t)__ehdr_start)&~15ull)+1); } }
     u64 now=plat_ns();
     if(now-window>=WINDOW_NS){
       write_window((now-start)/1000000000ull);
       window=now; g_samples=0; g_nlib=0;
-      memset(g_tc,0,sizeof g_tc); memset(g_fn,0,sizeof g_fn); memset(g_off,0,sizeof g_off); } }
+      memset(g_tc,0,sizeof g_tc); memset(g_fn,0,sizeof g_fn); memset(g_off,0,sizeof g_off);
+      memset(&g_ftc,0,sizeof g_ftc); memset(g_foff,0,sizeof g_foff); memset(g_fwait,0,sizeof g_fwait); memset(g_kcnt,0,sizeof g_kcnt); g_kother=0; } }
   return NULL; }
 
 void plat_prof_start(int boot){
@@ -113,6 +160,7 @@ void plat_prof_start(int boot){
   for(u32 i=0;i<g_nent;i++){ g_ent[i].host=(u64)(uintptr_t)g_mod->entry_fn[i]; g_ent[i].guest=g_mod->entry_addr[i];
     if(g_ent[i].host<g_lo) g_lo=g_ent[i].host; if(g_ent[i].host>g_hi) g_hi=g_ent[i].host; }
   qsort(g_ent,g_nent,sizeof *g_ent,ent_cmp);
+  kfn_init();
   pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a,256*1024);
   if(pthread_create(&t,&a,prof_thread,NULL)==0) pthread_detach(t);
   pthread_attr_destroy(&a); }

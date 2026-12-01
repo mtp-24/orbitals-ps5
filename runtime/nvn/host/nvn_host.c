@@ -137,7 +137,11 @@ void dm_gfx_shot_at(const char *path) { if (dm_gfx_ctl.shot_at) dm_gfx_ctl.shot_
 
 /* The clock and sleep of plat.h */
 #if defined(__linux__) || defined(__PS5__)
+#ifdef __PS5__
+uint64_t plat_now_ns(void) { extern unsigned long long plat_ns(void); return plat_ns(); }   /* the console's clock without a system call (plat_ps5.c) */
+#else
 uint64_t plat_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
+#endif
 uint64_t plat_realtime_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 void plat_sleep_ns(uint64_t ns) { struct timespec t = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)}; while (nanosleep(&t, &t) && errno == EINTR); }
 void plat_yield(void) { sched_yield(); }

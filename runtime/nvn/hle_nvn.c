@@ -1377,7 +1377,7 @@ static uint64_t g_aq_tail_peek(void) { return g_aq_tail; }
 static uint64_t g_aq_done_peek(void) { return atomic_load(&g_aq_done); }
 static unsigned __stdcall aq_main(void *arg) {
     (void)arg; SetThreadDescription(GetCurrentThread(), L"nvn translation"); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__PS5__)   /* the sampling profilers: plat.c, prof_ps5.c */
     { extern void plat_prof_add_focus_thread(HANDLE h); const char *pf = getenv("SWR_PROF_FOCUS"); if (!pf || !*pf) plat_prof_add_focus_thread(GetCurrentThread()); }   /* profile=1 samples it too, and on its own (focus); SWR_PROF_FOCUS=completion: vk_submit.c's completion thread instead */
 #endif
     for (;;) {
