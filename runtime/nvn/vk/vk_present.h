@@ -23,6 +23,7 @@ void vkp_wait(uint64_t ticket);             // until that present has been hande
 void vkp_flush(void);                       // until every enqueued present has
 uint64_t vkp_count(void);                   // presents handed to the GPU so far
 uint64_t vkp_dropped(void);                 // presents dropped (window minimized or occluded, swapchain unusable)
+void vkp_liveness_report(void);             // a line when the present thread has been in one step for over 2 s (vkt_log_stats)
 double vkp_presented_time(uint64_t n);      // seconds since start at which present n (from 1) was handed to the GPU; 0 = not yet, -1 = dropped
 void vkp_set_stall(uint64_t ns);            // unit tests: an extra pause before each present
 // Tests: copy the next presented frame (after scaling) into rgba (BGRA or RGBA as the swapchain format says; *bgr tells); 0 on success

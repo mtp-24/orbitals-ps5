@@ -37,9 +37,23 @@ static struct {
     int upscale; float sharpness;   // presentation shader modes: standard (0), sharp (2), EASU (3)
     int upscale_logged;
     int stretch_wide;
+    _Atomic int step; _Atomic uint64_t step_t, step_value;   // where the present thread is, since when (vkp_liveness_report)
 } g_p;
 
 static uint64_t t0_ns;
+
+// The present thread's step, for the stall report: a present that never ends blocks the game's next acquire, and the game
+// then waits on its frame sync with nothing else in the log
+enum { PS_IDLE, PS_FENCE, PS_ACQUIRE, PS_SUBMITTED_WAIT, PS_QUEUE };
+static void step(int s, uint64_t value) { atomic_store(&g_p.step_value, value); atomic_store(&g_p.step_t, now_ns()); atomic_store(&g_p.step, s); }
+void vkp_liveness_report(void) {
+    static const char *names[] = {"idle", "waiting for its frame's fence", "acquiring a swapchain image", "waiting for its frame's value to reach the queue", "in queue submit and present"};
+    int s = atomic_load(&g_p.step); uint64_t t = atomic_load(&g_p.step_t);
+    if (s == PS_IDLE || !t || now_ns() - t < 2000000000ull) return;
+    VKLOG("present thread %s for %.1f s (value %llu; submitted %llu, done %llu, GPU timeline %llu; %llu presents, %llu queued)", names[s], (now_ns() - t) / 1e9,
+          (unsigned long long)atomic_load(&g_p.step_value), (unsigned long long)atomic_load(&g_vk.tl_submitted), (unsigned long long)atomic_load(&g_vk.tl_done),
+          (unsigned long long)vk_tl_value(), (unsigned long long)atomic_load(&g_p.count), (unsigned long long)(g_p.in - g_p.read));
+}
 
 static VkShaderModule shader(const uint32_t *code, size_t bytes) {
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, bytes, code};
@@ -342,10 +356,12 @@ static int present_one(const pq_item *it) {
     if (!g_p.sc) return 1;
     vkf_poll();
     frame_t *f = &g_p.fr[g_p.fi]; g_p.fi = (g_p.fi + 1) % NFR;
-    if (f->used) { vkWaitForFences(g_vk.dev, 1, &f->fence, VK_TRUE, UINT64_MAX); vkResetFences(g_vk.dev, 1, &f->fence); }
+    if (f->used) { step(PS_FENCE, it->wait_value); vkWaitForFences(g_vk.dev, 1, &f->fence, VK_TRUE, UINT64_MAX); vkResetFences(g_vk.dev, 1, &f->fence); }
     uint64_t a0 = now_ns(); uint32_t idx = 0;
+    step(PS_ACQUIRE, it->wait_value);
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_p.sc, 250000000ull, f->acq, VK_NULL_HANDLE, &idx);
     g_p.acq_ns += now_ns() - a0;
+    step(PS_IDLE, 0);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         f->used = 0;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { g_p.stale = 1; return 1; }
@@ -418,11 +434,14 @@ static int present_one(const pq_item *it) {
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &img->ready, 1, &g_p.sc, &idx, NULL};
     // On one queue a wait for work behind it never ends, so the frame's value must be on the queue first: the flush in present_main can come while the frame is still being recorded or
     // committed. (Not the long-race stall in CHANGES_SWITCH2RECOMP.md: that one outlived this)
+    step(PS_SUBMITTED_WAIT, it->wait_value);
     while (it->wait_value && atomic_load(&g_vk.tl_submitted) < it->wait_value && !atomic_load(&g_vk.lost)) { vks_flush(); if (atomic_load(&g_vk.tl_submitted) < it->wait_value) Sleep(1); }
+    step(PS_QUEUE, it->wait_value);
     AcquireSRWLockExclusive(&g_vk.qlock);
     r = vkQueueSubmit2(g_vk.q, 1, &si, f->fence);
     VkResult pr = r == VK_SUCCESS ? vkQueuePresentKHR(g_vk.q, &pi) : r;
     ReleaseSRWLockExclusive(&g_vk.qlock);
+    step(PS_IDLE, 0);
     f->used = r == VK_SUCCESS;
     if (r != VK_SUCCESS) { VKRED("present submit failed (%d)", r); vk_lost("a present", r); return -1; }
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) g_p.stale = 1;

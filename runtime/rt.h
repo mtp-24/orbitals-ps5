@@ -38,6 +38,7 @@ int  plat_thread(PThreadFn fn, void* arg, size_t stack);
 void plat_thread_low_priority(void);
 void plat_thread_high_priority(void);
 void plat_thread_exit(void);
+__attribute__((noreturn)) void plat_exit(int code, int run_atexit);   /* ends the process now, without joining the guest threads */
 void* plat_thread_self(void); void plat_thread_forget(void* h); int plat_thread_pc(void* h, u64* pc); int plat_addr_module(u64 a, char* name, int n, u64* off); int plat_addr_base(u64 a, char* name, int n, u64* off);
 void plat_sleep_ns(i64 ns);
 void plat_yield(void);
@@ -59,6 +60,12 @@ extern int g_ww_ok;
 int  plat_vm_commit(u8* p, u64 size);
 void plat_vm_decommit(u8* p, u64 size);
 void plat_vm_readonly(u8* p, u64 size);
+#ifdef __PS5__
+/* nvn/host/vm_ps5.c: guest memory the GPU shares (imported pools) keeps the GPU's access through every protection change. split: [a, a+n)
+   in address order as the parts outside the shared ranges (gap) and inside them (shared); gpu_protect: a shared part with the CPU's access cpu */
+int  swr_ps5_split(void* a, size_t n, int (*gap)(uintptr_t lo, uintptr_t hi, void* ctx), int (*shared)(uintptr_t lo, uintptr_t hi, void* ctx), void* ctx, int wait);
+int  swr_ps5_gpu_protect(uintptr_t lo, uintptr_t hi, int cpu);
+#endif
 void* plat_dl_open(const char* path); void* plat_dl_sym(void* h, const char* name);
 int  plat_mkdir(const char* path);
 int  plat_is_dir(const char* path);
@@ -101,9 +108,41 @@ void logf_(int lvl, const char* fmt, ...);
 void fatal(const char* fmt, ...);
 
 /* ======================================================= address space */
+#ifdef __PS5__
+/* The console: guest address == host address, and no single range holds the desktop layout (the GPU window is
+   8-12 GiB and the SDK refuses a range across it). Each region is one MKW Pit Stop's console probes reserved and
+   backed with direct memory (its tools/ps5/README.md, the ps5-high144 layout: the 64-128 GiB alias, the 144-158 GiB
+   low block, and the 256 MiB module and kernel windows at 160 GiB). A range only reserved is not enough: the
+   ps5-low36 block at 36 GiB reserved but refused its first commit (Orbitals' first console boot). The gaps between
+   the regions are never the game's (mem_init). The lifter places the code at PS5_CODE_BASE (ps5/build_title.py:
+   switchrecomp.py --code-base). */
+#define PS5_GIB        0x40000000ull
+#define PS5_ALIAS_BASE (64*PS5_GIB)    /* 64-128 GiB */
+#define PS5_ALIAS_SIZE (64*PS5_GIB)
+#define HEAP_BASE      (144*PS5_GIB)   /* the heap region, 12 GiB: 144-156 GiB */
+#define PS5_HEAP_REGION (12*PS5_GIB)
+#define PS5_STACK_BASE (156*PS5_GIB)   /* 156-158 GiB */
+#define STACK_SIZE     (2*PS5_GIB)
+#define PS5_CODE_BASE  (160*PS5_GIB)   /* the game's modules and NROs: MKW's 256 MiB module window */
+#define CODE_END       (PS5_CODE_BASE+0x10000000ull)
+#define PS5_KERN_BASE  CODE_END        /* the guest threads' TLS blocks: MKW's 256 MiB kernel window */
+#define PS5_KERN_END   (PS5_KERN_BASE+0x10000000ull)
+#define AS_BASE        0x08000000ull
+#define AS_SIZE        PS5_KERN_END
+/* The ASLR region the game is told about starts at the alias region. nn::os places shared memory (nn::time's, at start) at random
+   addresses of the ASLR region outside the heap and alias regions (the stack region is fine) and gives up after some 40 tries. Every gap
+   of this layout is held back (the console refuses 128-144 GiB: something of its own is there), so from AS_BASE a try found free space
+   (the stack region, the pages near the code) about one time in 40 and about one boot in three stopped in nn::time; from the alias,
+   about one time in 9. (Telling the game a smaller alias region instead made it exit at start) */
+#define ASLR_BASE      PS5_ALIAS_BASE
+#else
 #define AS_SIZE        0x2000000000ull
 #define AS_BASE        0x08000000ull
+#define ASLR_BASE      AS_BASE
 #define HEAP_BASE      0x100000000ull
+#define CODE_END       HEAP_BASE        /* the code and the NROs a game maps go below the heap */
+#define STACK_SIZE     0x100000000ull
+#endif
 /* Switch 2 games get a 12 GB heap region (they ask for ~9 GB at boot); the alias region then starts 4 GB higher and
    ends where it did, so the stack and TLS don't move */
 extern u64 g_heap_region, g_alias_base;
@@ -115,7 +154,6 @@ extern u64 g_heap_region, g_alias_base;
 extern u64 g_alias_size, g_stack_base, g_kern_base, g_kern_end;
 #define ALIAS_SIZE     g_alias_size
 #define STACK_BASE     g_stack_base
-#define STACK_SIZE     0x100000000ull
 #define KERN_BASE      g_kern_base        /* TLS, kernel stacks, our own shmem */
 #define KERN_END       g_kern_end
 extern int g_as36;
@@ -354,6 +392,7 @@ int code_dynamic_call(u64 pc); /* Generated module advertises dispatch-routed ta
 void hid_update(void);
 void hid_rumble_update(int player, u32 device_id, int enabled);
 void hid_rumble_stop(void);
+int hid_rumble_bands(int player, float bands[2][4]);   /* the guest's HD rumble per half: low amp, low Hz, high amp, high Hz */
 void vi_init(void);
 void vi_vsync_tick(void);
 void nv_init(void);

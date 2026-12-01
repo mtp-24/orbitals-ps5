@@ -15,10 +15,18 @@ VKF_DEVICE_OPT(VKF_DEF)
 VKF_HIDDEN PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 #undef VKF_DEF
 
+#ifdef __PS5__
+/* RADV is linked into the title; its loader-interface entry point (PS5_VulkanTemplate ps5/src/main.cpp) */
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *name);
+#else
 static HMODULE g_lib;
+#endif
 
 int vkf_load_global(void) {
     if (vkGetInstanceProcAddr) return 0;
+#if defined(__PS5__)
+    vkGetInstanceProcAddr = vk_icdGetInstanceProcAddr;
+#else
 #ifdef _WIN32
     if (!g_lib) g_lib = LoadLibraryW(L"vulkan-1.dll");
 #else
@@ -27,6 +35,7 @@ int vkf_load_global(void) {
 #endif
     if (!g_lib) return -1;
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(g_lib, "vkGetInstanceProcAddr");
+#endif
     if (!vkGetInstanceProcAddr) return -1;
 #define L(n) n = (PFN_##n)vkGetInstanceProcAddr(NULL, #n);
     VKF_GLOBAL(L)

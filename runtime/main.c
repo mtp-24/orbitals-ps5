@@ -252,6 +252,7 @@ static void ini_apply(const char* k, const char* v){
     else if(!strcmp(k,"log")) g_verbose=atoi(v);
     else if(!strcmp(k,"diag")) g_opt_diag=atoi(v);
     else if(!strcmp(k,"audio_slowdown")) g_opt_audio_slowdown=atoi(v)!=0;
+    else if(!strcmp(k,"audio_channels")) g_opt_audio_channels= atoi(v)==6? 6 : 2;
     else if(!strcmp(k,"smooth_recording")) g_opt_rec_smooth=atoi(v);
     else if(!strcmp(k,"recording_fps")){ g_opt_rec_fps=atoi(v); if(g_opt_rec_fps<15) g_opt_rec_fps=15; if(g_opt_rec_fps>60) g_opt_rec_fps=60; }
     else if(!strcmp(k,"fps_limit")){ g_opt_fps=atoi(v); if(g_opt_fps!=30 && g_opt_fps<60 && g_opt_fps!=0) g_opt_fps=60; }
@@ -345,6 +346,9 @@ static const IniOpt INI_INPUT[]={
   {"gyro_invert","0","Gyro inversion: 0 = normal, 1 = horizontal, 2 = vertical, 3 = both"},
   {"gyro_calibrate","0","1 = calibrate the gyro the next time the controller lies still for 2 s, then store it (sets itself back to 0)"},
   {"gyro_delivery","samples","samples = integrate sensor samples, latest = hold latest velocity on camera clock (50 ms expiry)"},
+#ifdef __PS5__
+  {"haptics_strength","2.0","DualSense haptics: how hard the game's HD rumble drives the controllers' actuators, 0.5 (soft) to 4 (strong)"},
+#endif
   {NULL,NULL,NULL}};
 
 static const IniOpt INI_GRAPHICS[]={
@@ -382,6 +386,9 @@ static const IniOpt INI_FG[]={
 
 static const IniOpt INI_AUDIO[]={
   {"audio_slowdown","1","1 = slow live audio smoothly when the PC cannot keep up; retain every queued sample (F1)"},
+#ifdef __PS5__
+  {"audio_channels","2","2 = stereo, 6 = 5.1 surround (the console's Audio Format setting picks how it reaches the TV or\n;   receiver; applies on restart)"},
+#endif
   {NULL,NULL,NULL}};
 static const IniOpt INI_REC[]={
   {"smooth_recording","1","1 = F7 recordings are always smooth: the game runs in slow motion while recording\n;   if the PC can't keep up, but the exported video plays at normal speed with no stutter"},
@@ -492,10 +499,13 @@ typedef const SwrModule* (*ModFn)(void);
 #error Build the runtime with switchrecomp.py to generate its code contract
 #endif
 static const char runtime_contract[] __attribute__((used)) = "Orbitals runtime contract v1:" SWR_CODE_CONTRACT;
+/* a code module linked into the runtime's own image (the PS5 build's glue) instead of a separate library */
 #if !defined(_WIN32)
 __attribute__((weak)) const SwrModule* swr_module_static(void);
+__attribute__((weak)) const u64* swr_module_static_dynamic_calls(void);
 #else
 const SwrModule* swr_module_static(void) __attribute__((weak));
+const u64* swr_module_static_dynamic_calls(void) __attribute__((weak));
 #endif
 int g_code_tcc;
 
@@ -504,7 +514,8 @@ static void* g_code_dl;
 /* 1 when the code module was generated with guest calls to pc going through the dispatch table (codegen.py DYNAMIC_CALLS), so a
    g_disp replacement for pc also sees the game's direct calls */
 int code_dynamic_call(u64 pc){
-  const u64* l= g_code_dl? (const u64*)plat_dl_sym(g_code_dl,"swr_dynamic_calls") : NULL;
+  const u64* l= g_code_dl? (const u64*)plat_dl_sym(g_code_dl,"swr_dynamic_calls")
+              : swr_module_static_dynamic_calls? swr_module_static_dynamic_calls() : NULL;
   for(;l && *l;l++) if(*l==pc) return 1;
   return 0;
 }
@@ -556,6 +567,12 @@ void services_init(void){
 }
 
 static void split_path(const char* argv0){
+#ifdef __PS5__
+  /* the title's own folder (/app0) is read-only: its settings, Orbitals_data/ (exefs, romfs, saves), hints, logs and
+     caches live in one folder of the console's writable /data */
+  (void)argv0; strcpy(g_exedir,"/data/orbitals/"); strcpy(g_exename,"Orbitals"); plat_mkdir("/data/orbitals");
+  { extern void plat_env_file(const char*); plat_env_file("/data/orbitals/Orbitals.env"); } return;
+#endif
   char p[1024]; strncpy(p,argv0?argv0:"",1023); p[1023]=0;
   char* s1=strrchr(p,'/'), *s2=strrchr(p,'\\'), *s=s1>s2? s1 : s2;
   const char* base= s? s+1 : p;
@@ -594,14 +611,29 @@ int swr_main(int argc, char** argv){
   g_t0=plat_ns();
   LOG("SwitchRecomp - %s (runtime %s, built %s)\n",g_exename,SWR_RUNTIME_VERSION,__DATE__);
   LOG("release %s\n",SWR_RELEASE);
+#ifdef __PS5__
+  { extern void plat_env_log(void); plat_env_log(); }
+#endif
   if(load_code()) fatal("Could not load the game's recompiled code.");
   if(g_mod->abi!=SWR_MODULE_ABI) fatal("The recompiled code is from another SwitchRecomp version.");
+#ifdef __PS5__
+  { u64 end=g_mod->code_hi;   /* the modules' whole spans (data and bss after the code), the NROs placed ahead of time too */
+    for(u32 i=0;i<g_mod->nmods;i++) if(g_mod->mods[i].base+g_mod->mods[i].size>end) end=g_mod->mods[i].base+g_mod->mods[i].size;
+    if(g_mod->code_lo<PS5_CODE_BASE || end>CODE_END)
+      fatal("The recompiled code is placed at %llx-%llx, outside the console's code region (%llx-%llx): generate it with "
+            "--code-base 0x%llx (ps5/build_title.py does).",(unsigned long long)g_mod->code_lo,(unsigned long long)end,
+            (unsigned long long)PS5_CODE_BASE,(unsigned long long)CODE_END,(unsigned long long)PS5_CODE_BASE); }
+#endif
   LOG("code: %u recompiled entry points\n",g_mod->nentries);
   g_title_id=g_mod->title_id;
   if((g_title_id>>56)==0x04 && !getenv("SWR_TICK_19M2")){ g_tick_hz=31250000; g_rtapi.tick_hz=g_tick_hz; LOG("clock: Switch 2 system counter, 31.25 MHz\n"); }
   { /* npdm MMU flags: bits 1-3 = address space type, 1 = the old 36-bit one */
     char q[1200]; snprintf(q,sizeof q,"%sexefs/main.npdm",g_datadir); FILE* f=fopen(q,"rb");
-    if(f){ u8 h[0x10]; if(fread(h,1,0x10,f)==0x10 && !memcmp(h,"META",4) && ((h[0x0C]>>1)&7)==1){ mem_layout_36bit(); LOG("npdm: 36-bit address space (stack and TLS kept below 64 GB)\n"); } fclose(f); } }
+    if(f){ u8 h[0x10]; if(fread(h,1,0x10,f)==0x10 && !memcmp(h,"META",4) && ((h[0x0C]>>1)&7)==1){
+#ifdef __PS5__
+        fatal("This game asks for the 36-bit address space, which the console's fixed layout (rt.h) does not give.");
+#endif
+        mem_layout_36bit(); LOG("npdm: 36-bit address space (stack and TLS kept below 64 GB)\n"); } fclose(f); } }
   if((g_title_id>>56)==0x04 && !getenv("SWR_HEAP8")){ mem_layout_nx2(); LOG("memory: Switch 2 layout, 12 GB heap region\n"); }
   mem_init(); if(g_opt_null_trap){ plat_vm_readonly(g_mem,0x10000); LOG("null_trap: writes to page 0 crash with a log\n"); }
   kernel_init(); build_dispatch();
@@ -654,7 +686,7 @@ int swr_main(int argc, char** argv){
 #if defined(_WIN32)
   TerminateProcess(GetCurrentProcess(),0);   /* don't join the guest threads */
 #endif
-  _exit(0);
+  plat_exit(0,0);
 }
 
 #if !defined(_WIN32)

@@ -7,8 +7,15 @@
 
 u8* g_mem;
 u64 g_heap_size, g_heap_max = 0x180000000ull;   /* heap cap: 6 GB */
-u64 g_alias_size=0x1000000000ull, g_stack_base=0x1300000000ull, g_kern_base=0x1400000000ull, g_kern_end=0x1800000000ull;
 int g_as36;
+#ifdef __PS5__
+/* the console's fixed layout (rt.h): the Switch 2 sizes, at the addresses the console has room for */
+u64 g_alias_size=PS5_ALIAS_SIZE, g_stack_base=PS5_STACK_BASE, g_kern_base=PS5_KERN_BASE, g_kern_end=PS5_KERN_END;
+u64 g_heap_region=PS5_HEAP_REGION, g_alias_base=PS5_ALIAS_BASE;
+void mem_layout_nx2(void){}
+void mem_layout_36bit(void){}
+#else
+u64 g_alias_size=0x1000000000ull, g_stack_base=0x1300000000ull, g_kern_base=0x1400000000ull, g_kern_end=0x1800000000ull;
 u64 g_heap_region=0x200000000ull, g_alias_base=0x300000000ull;
 void mem_layout_nx2(void){
   if(g_as36) return;
@@ -22,6 +29,7 @@ void mem_layout_nx2(void){
   g_kern_end=g_kern_base+0x400000000ull;
 }
 void mem_layout_36bit(void){ g_as36=1; g_alias_size=0xA00000000ull; g_stack_base=0xD00000000ull; g_kern_base=0xE00000000ull; g_kern_end=0x1000000000ull; }
+#endif
 
 static MemBlock* blk; static int nblk, capblk;
 static PMutex g_memlock;
@@ -34,8 +42,17 @@ int g_identity_mem;   /* guest address == host address (renderer=vulkan, plat_id
 static void ins_at(int i, MemBlock b);
 void mem_init(void){
   pm_init(&g_memlock);
-  if(g_identity_mem){   /* Windows keeps the first 64 KB and two fixed pages at 7ffe0000: page 0 can't be mapped, and the game never gets that hole */
-    MemBlock h={0x7FFE0000ull,0x10000,MS_INACCESSIBLE,0,0,0,0}; ins_at(0,h); LOG("memory: identity mapped, guest address == host address\n"); return; }
+  if(g_identity_mem){
+#ifdef __PS5__
+    /* only the regions of rt.h's console layout are reserved (plat_identity_early): the game never gets the rest */
+    static const u64 hole[][2]={{AS_BASE,PS5_ALIAS_BASE},{PS5_ALIAS_BASE+PS5_ALIAS_SIZE,HEAP_BASE},
+                                {PS5_STACK_BASE+STACK_SIZE,PS5_CODE_BASE}};
+    for(int i=0;i<(int)(sizeof hole/sizeof hole[0]);i++){ MemBlock h={hole[i][0],hole[i][1]-hole[i][0],MS_INACCESSIBLE,0,0,0,0}; ins_at(i,h); }
+#else
+    /* Windows keeps the first 64 KB and two fixed pages at 7ffe0000: page 0 can't be mapped, and the game never gets that hole */
+    MemBlock h={0x7FFE0000ull,0x10000,MS_INACCESSIBLE,0,0,0,0}; ins_at(0,h);
+#endif
+    LOG("memory: identity mapped, guest address == host address\n"); return; }
   g_mem = plat_vm_reserve(AS_SIZE);
   if(!g_mem) fatal("Could not reserve %llu GB of virtual memory for the game.", (unsigned long long)(AS_SIZE>>30));
   /* page 0 is mapped and zeroed so a NULL(+off) read gives 0 instead of a crash */

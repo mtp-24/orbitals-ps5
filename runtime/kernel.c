@@ -210,7 +210,7 @@ void process_exit(int code, CPU* c, const char* origin){
     }
   }
   LOG("The game exited (code %d)\n",code);
-  fflush(NULL); exit(code);
+  fflush(NULL); plat_exit(code,1);
 }
 
 /* ============================================================ kernel mutex arbitration */
@@ -487,6 +487,7 @@ static u32 svc_map_shm(u32 h, u64 addr, u64 size, u32 perm){
   if((addr|size)&0xFFF || !size) return R_BADADDR;
   if(size<s->size) size=s->size;
   if(mem_map(addr,size,MS_SHARED,perm&3)) return R_BADMEMSTATE;
+  LOG("shared memory %s mapped at %llx (%llu KB)\n",s->o.name? s->o.name : "?",(unsigned long long)addr,(unsigned long long)(size>>10));
   memcpy(GP(addr),s->host,s->size);
   s->gaddr=addr;
   return 0; }
@@ -564,8 +565,8 @@ static u32 svc_get_info_(u32 id0, u32 h, u64 id1, u64* out){
     case 9: *out=0; return 0;                                    /* resource limit handle 0 */
     case 10: *out=0; return 0;
     case 11: { u64 r=plat_ns()*0x9E3779B97F4A7C15ull^(id1*0xC2B2AE3D27D4EB4Full); *out=r; return 0; }
-    case 12: *out=AS_BASE; return 0;
-    case 13: *out=(g_as36? 0x1000000000ull : AS_SIZE)-AS_BASE; return 0;
+    case 12: *out=ASLR_BASE; return 0;                             /* (the PS5 starts it at the alias: rt.h ASLR_BASE) */
+    case 13: *out=(g_as36? 0x1000000000ull : AS_SIZE)-ASLR_BASE; return 0;
     case 14: *out=STACK_BASE; return 0;
     case 15: *out=STACK_SIZE; return 0;
     case 16: *out=g_sysres_size; return 0;                       /* SystemResourceSize (npdm) */

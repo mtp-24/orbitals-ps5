@@ -20,6 +20,7 @@ typedef struct {
     uint64_t value, t_commit, t_submit;   // t_submit: handed to the queue (SWR_TRACE)
     unsigned long long trace_commit;     // trace clock at the end of recording
     uint64_t take_seq;   // when it was taken for recording (vks_take_seq): vk_retire waits for every slot taken before it to be committed
+    int host_writes;     // GPU writes into guest memory itself (imported pools, vk_mem.c): one barrier to the host at the end (vks_host_writes)
     postq_t posts;   // of post_t; room reserved before a dispatch for its landings (vks_post_reserve)
 } slot_t;
 
@@ -34,6 +35,7 @@ static HANDLE g_thread; static _Atomic int g_stop;
 static int g_batch = 4;                     // NXRT_VK_BATCH: committed submissions held back before one queue submit
 static int g_completion_wake;              // NXRT_VK_COMPLETION_WAKE=1: A/B the idle completion-thread wakeup
 static _Atomic uint64_t g_subs, g_qsubs, g_empty, g_posted;
+static _Atomic uint64_t g_comp_beat;        // the completion thread's last loop (vks_wait_report)
 #include "game_profile.h"
 #include "nvn_timestamp.h"   // gfx/: NVN counter records count 614.4 MHz ticks of the guest clock
 uint64_t guest_ns(void);
@@ -55,6 +57,7 @@ static int slot_take(void) {
         for (int i = 0; i < NSLOT; i++) if (g_slot[i].state == S_FREE) {
             slot_t *s = &g_slot[i];
             s->state = S_RECORDING; s->up_used = 0; s->value = 0; s->t_submit = 0; s->take_seq = atomic_fetch_add(&g_take_seq, 1) + 1; postq_reset(&s->posts); s->posts.esz = sizeof(post_t); s->deferred = 0; atomic_store(&s->recorded, 0);
+            s->host_writes = 0;
             { VTR0();
               static int rel = -1; if (rel < 0) { const char *e = getenv("NXRT_VK_CB_RELEASE"); rel = !e || *e != '0'; }
               vkResetCommandPool(g_vk.dev, s->pool, rel ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0);
@@ -130,6 +133,7 @@ static unsigned __stdcall completion_main(void *arg) {
 #endif
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     while (!atomic_load(&g_stop) && !atomic_load(&g_vk.lost)) {
+        atomic_store(&g_comp_beat, now_ns());
         AcquireSRWLockExclusive(&g_lk);
         uint64_t want = 0, age_from = 0;
         for (int k = 0; k < g_norder; k++) {
@@ -205,6 +209,9 @@ void vks_slot_recorded(int slot) {
     if (TryAcquireSRWLockExclusive(&g_lk)) { flush_locked(); WakeAllConditionVariable(&g_cv); ReleaseSRWLockExclusive(&g_lk); }
 }
 static int cur_here(void) { return g_cur >= 0 && GetCurrentThreadId() == g_cur_tid; }
+// The submission being recorded writes guest memory on the GPU (an imported pool): it ends with a barrier to the host (commit_locked).
+// 0 when the caller is not the recording thread: it records a barrier of its own
+int vks_host_writes(void) { if (!cur_here()) return 0; g_slot[g_cur].host_writes = 1; return 1; }
 uint64_t vks_recording_seq_here(void) { return cur_here() ? g_slot[g_cur].take_seq : 0; }
 int vks_recording(void) { return g_cur >= 0; }
 VkCommandBuffer vks_cb(void) { return g_cur >= 0 ? g_slot[g_cur].main : VK_NULL_HANDLE; }
@@ -249,6 +256,8 @@ static uint64_t commit_locked(int i) {
     slot_t *s = &g_slot[i];
     if (s->up_used) vk_mem_barrier(s->up, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    // the game's CPU reads what the GPU wrote into guest memory once the submission completes: one dependency for all of it (no pass is open at a commit)
+    if (s->host_writes) vk_mem_barrier(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     if (s->deferred) vkd_end(i, s->up, s->main);   // the recorder ends them after the commands it still has
     else { vkEndCommandBuffer(s->up); vkEndCommandBuffer(s->main); }
     s->value = atomic_fetch_add(&g_vk.tl_assigned, 1) + 1;
@@ -292,6 +301,18 @@ void vks_wait_report(void) {
     uintptr_t base = (uintptr_t)GetModuleHandleA(NULL); AcquireSRWLockExclusive(&g_ws_lk);
     for (int i = 0; i < 16; i++) { wait_site *w = &g_ws[i]; if (w->n && w->ns > 20000000) VKLOG("GPU waits, last 5 s: %.0f ms in %llu waits from exe+%llx exe+%llx exe+%llx", w->ns / 1e6, (unsigned long long)w->n, (unsigned long long)((uintptr_t)w->pc[0] - base), (unsigned long long)((uintptr_t)w->pc[1] - base), (unsigned long long)((uintptr_t)w->pc[2] - base)); }
     memset(g_ws, 0, sizeof g_ws); ReleaseSRWLockExclusive(&g_ws_lk);
+    // committed work older than 2 s: which side holds it (still pending: the recorder or a flush; submitted: the GPU or the completion thread)
+    AcquireSRWLockExclusive(&g_lk);
+    uint64_t oldest = 0, value = 0; int pend = 0, sub = 0, deferred_open = 0;
+    for (int k = 0; k < g_norder; k++) { slot_t *s = &g_slot[g_order[k]];
+        if (s->state == S_PENDING) { pend++; if (s->deferred && !atomic_load(&s->recorded)) deferred_open++; } else sub++;
+        if (!oldest) { oldest = s->t_commit; value = s->value; } }
+    int cur = g_cur; DWORD cur_tid = g_cur_tid; uint64_t beat = atomic_load(&g_comp_beat);
+    ReleaseSRWLockExclusive(&g_lk);
+    if (oldest && now_ns() - oldest > 2000000000ull)
+        VKLOG("submissions: the oldest (value %llu) committed %.1f s ago; %d pending (%d still being recorded), %d submitted; done %llu, submitted %llu, assigned %llu, GPU timeline %llu; recording slot %d (thread %lu); completion thread last looped %.0f ms ago",
+              (unsigned long long)value, (now_ns() - oldest) / 1e9, pend, deferred_open, sub, (unsigned long long)atomic_load(&g_vk.tl_done), (unsigned long long)atomic_load(&g_vk.tl_submitted),
+              (unsigned long long)atomic_load(&g_vk.tl_assigned), (unsigned long long)vk_tl_value(), cur, (unsigned long)cur_tid, beat ? (now_ns() - beat) / 1e6 : -1.0);
 }
 int vks_wait(uint64_t fence, uint64_t timeout_ns) {
     if (!fence) return 1;

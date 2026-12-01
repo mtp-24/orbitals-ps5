@@ -11,6 +11,7 @@ extern "C" {
 
 int vkm_init(void);
 void vkm_shutdown(void);
+void vkm_pool_next_flags(uint32_t flags);   // the NVN pool flags of this thread's next vkm_pool_add (it imports CPU-visible pools)
 void vkm_pool_add(const void *mem, uint64_t size);
 void vkm_pool_del(const void *mem);
 int vkm_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // lookup only: 1 when [addr, addr+len) lies in a pool
@@ -29,7 +30,7 @@ int vkm_wb_prepare(vkm_writeback *w);   // 1 when a snapshot copy was recorded (
 void vkm_gpu_writebacks(vkm_writeback *ranges, int count);
 void vkm_wb_drop(vkm_writeback *ranges, int count);
 // GPU writes whose bytes the CPU knows (inline uniform updates, fills): guest memory gets the same bytes at completion; data is copied
-void vkm_cpu_also(uint64_t addr, uint64_t len, const void *data, int fill, uint32_t value);
+void vkm_cpu_also(uint64_t addr, uint64_t len, const void *data, int fill, uint32_t value, int recorded);   // recorded: the GPU write is in the command buffer
 // Every pool's written pages, within the frame's upload budget (the policy until the replay calls vkm_use; then a background prefetch). Returns bytes queued
 uint64_t vkm_sync_all(void);
 void vkm_frame_tick(uint64_t frame);       // at each present: the budget restarts, hot pages age, statistics every 300 frames

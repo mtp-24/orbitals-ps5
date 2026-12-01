@@ -111,7 +111,11 @@ static GuestFn g_hle_boot;
 static void nvn_hle_thunk(CPU* RESTRICT c, u64 e){
   nxrt_hle_table[(e-g_nvn_lo)>>2].adapter((void*)c); c->pc=c->x[30]; }
 
+#ifdef __PS5__
+int gpu_nvn_wanted(void){ return 1; }   /* the console's only renderer: NVN on RADV */
+#else
 int gpu_nvn_wanted(void){ const char* g=getenv("SWR_GPU"); return g && !strcmp(g,"nvn"); }
+#endif
 
 static void nvn_hle_boot(CPU* RESTRICT c, u64 e){ (void)e; adapter_nvnBootstrapLoader((void*)c); c->pc=c->x[30]; }
 
@@ -163,6 +167,12 @@ static void nvn_hle_install(u64 (*find)(const char*)){
   _Static_assert(offsetof(CPU,v)==280,"the layout nvn/host/nxw/guest_cpu.h copies");
   for(u32 i=0;i<nxrt_hle_count;i++) g_disp[((g_nvn_lo-g_code_lo)>>2)+i]=nvn_hle_thunk;
   g_hle_boot=g_disp[(a-g_code_lo)>>2]; g_disp[(a-g_code_lo)>>2]=nvn_hle_boot;
+#ifdef __PS5__
+  /* the console's only renderer (gpu_nvn_wanted); no renderer= key sets it there. Before the frame history below: without
+     it the game's own nn::vi::ListFrameHistory asks a vi2 we don't serve, never sees a frame presented, and Unreal's frame
+     end sync, which waits for the flip once the startup movie runs, stops the game (PS5 boots 4-7) */
+  if(!getenv("NXRT_GFX")) _putenv("NXRT_GFX=vulkan");
+#endif
   if(!getenv("SWR_NO_VI_HISTORY") && gfx_frame_history_available()){
     u64 latest=find("_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE");
     u64 list=find("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE");

@@ -35,9 +35,13 @@ typedef struct {
     uint64_t hot_n, cursor;       // vkm_sync_all's position
     uint64_t up_b, up_never, up_hot;   // bytes uploaded since the last report: all, of pages never copied, of hot pages
     uint32_t nvn_flags;           // the game's NVNmemoryPoolFlags (vkm_pool_flags): CPU_NO_ACCESS = the CPU never reads or writes it
+    int imported;                 // the guest pages are the buffer's memory (pool_import): no copies either way
+    VkDeviceMemory imem;          // that import, of [ilo, ihi): the pool rounded out to the import's alignment
+    uint64_t ilo, ihi;
 } pool_t_;
 
 static pool_t_ *g_pool[MAXPOOL]; static int g_npool;
+static _Atomic uint64_t s_imported_pools, s_imported_bytes, s_import_failed;   // imported pools live now, their bytes, and imports refused (pool_import)
 static _Atomic uint32_t g_pool_gen = 1;   // moves whenever a pool comes or goes (vkm_use's remembered buffers and offsets are then stale)
 static SRWLOCK g_lk = SRWLOCK_INIT;
 static uint64_t g_frame = 1;
@@ -283,6 +287,13 @@ static void pool_free(pool_t_ *p) {
     for (int k = 0; k < p->nwin; k++) if (p->buf[k]) { vkr_bview_forget(p->buf[k]); vkDestroyBuffer(g_vk.dev, p->buf[k], NULL); }
     if (p->sparse) { for (uint64_t g = 0; g < p->ngran; g++) vk_free_mem(&p->gran[g]); free(p->gran); }
     else for (int k = 0; k < p->nwin; k++) vk_free_mem(&p->mem[k]);
+    if (p->imem) {   // an import: the guest pages stay the game's
+#ifdef __PS5__
+        swr_ps5_gpu_range((void *)p->ilo, (size_t)(p->ihi - p->ilo), 0);
+#endif
+        vkFreeMemory(g_vk.dev, p->imem, NULL);
+        atomic_fetch_sub(&s_imported_pools, 1); atomic_fetch_sub(&s_imported_bytes, p->size);
+    }
     if (p->shadow) {
         if (g_lz_mode > 0) lz_forget_pool(p);   // no listed page may copy into these shadows any more
         for (uint64_t i = 0; i < (p->npages + SHADOW_PAGES - 1) / SHADOW_PAGES; i++) free(p->shadow[i]);
@@ -292,7 +303,18 @@ static void pool_free(pool_t_ *p) {
 }
 static void pool_free_cb(void *arg) { pool_free(arg); }
 
+enum { NVN_POOL_CPU_NO_ACCESS = 0x1, NVN_POOL_PHYSICAL = 0x100, NVN_POOL_VIRTUAL = 0x200, IMPORT_PAGE = 0x4000 };   // IMPORT_PAGE: the PS5 winsys's page (radv_ps5_buffer_from_ptr checks it)
+static uint64_t g_import_align;   // 0: no imports on this device (vkm_init)
+static int pool_import(pool_t_ *p);   // below, with the rest of the imported pools
+// The NVN layer hands over the next pool's flags just before adding it (vkm_pool_next_flags), so the pool is imported (or not) before any other
+// thread can find it: an import later would swap the buffer under a recording thread that already took the mirror's
+static _Thread_local uint32_t t_next_flags;
+static _Thread_local int t_next_has;
+void vkm_pool_next_flags(uint32_t flags) { t_next_flags = flags; t_next_has = 1; }
+static int import_wanted(uint32_t flags) { return !(flags & (NVN_POOL_CPU_NO_ACCESS | NVN_POOL_PHYSICAL | NVN_POOL_VIRTUAL)); }
+
 void vkm_pool_add(const void *mem, uint64_t size) {
+    int has_flags = t_next_has; uint32_t flags = has_flags ? t_next_flags : 0; t_next_has = 0;   // this add's, whatever happens to it (none: a run of a virtual pool)
     if (!g_vk.up || !mem || !size) return;
     pool_t_ *p = calloc(1, sizeof *p);
     p->lo = (uintptr_t)mem; p->hi = p->lo + size; p->key = mem;
@@ -324,8 +346,9 @@ void vkm_pool_add(const void *mem, uint64_t size) {
         if (ok) vk_name((uint64_t)p->buf[k], VK_OBJECT_TYPE_BUFFER, "nvn memory pool");
     }
     if (!ok) { VKRED("cannot create the buffer of memory pool %p+%#llx", mem, (unsigned long long)size); pool_free(p); return; }
+    int try_import = g_import_align && has_flags && import_wanted(flags);   // backed at first use instead if the import is refused (pool_bind)
     if (p->sparse) { p->ngran = bsize / g_gran; p->gran = calloc(p->ngran, sizeof *p->gran); for (uint64_t g = 0; g < p->ngran; g++) p->gran[g].block = -1; }
-    else if (p->size >= (8u << 20)) {   // no sparse binding on this device, a large pool: all of it now
+    else if (p->size >= (8u << 20) && !try_import) {   // no sparse binding on this device, a large pool: all of it now
         for (int k = 0; k < p->nwin; k++) {
             VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_vk.dev, p->buf[k], &mr);
             if (vk_alloc_mem(&mr, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &p->mem[k])) { VKRED("no device memory for memory pool %p+%#llx", mem, (unsigned long long)size); pool_free(p); return; }
@@ -335,19 +358,92 @@ void vkm_pool_add(const void *mem, uint64_t size) {
     }
     if (p->nwin > 1) VKLOG("memory pool %p+%#llx: %d buffers of up to %llu MB%s (the device's largest buffer is %llu MB)", mem, (unsigned long long)size, p->nwin,
                            (unsigned long long)(w >> 20), ov ? ", overlapping by the same memory" : ", side by side", (unsigned long long)(g_max_buffer >> 20));
+    p->nvn_flags = flags;
     AcquireSRWLockExclusive(&g_lk);
-    if (g_npool < MAXPOOL) { g_pool[g_npool++] = p; qsort(g_pool, (size_t)g_npool, sizeof *g_pool, pool_cmp); p = NULL; atomic_fetch_add(&g_pool_gen, 1); }
+    if (g_npool < MAXPOOL) {
+        if (try_import) pool_import(p);   // under the lock: no pool can be added over its range meanwhile (pool_import's overlap check)
+        g_pool[g_npool++] = p; qsort(g_pool, (size_t)g_npool, sizeof *g_pool, pool_cmp); p = NULL; atomic_fetch_add(&g_pool_gen, 1);
+    }
     ReleaseSRWLockExclusive(&g_lk);
     if (p) { VKRED("too many memory pools (%d)", MAXPOOL); pool_free(p); return; }
     static int nlog; if (nlog++ < 32) VKLOG("memory pool %p+%#llx: device-local mirror%s", mem, (unsigned long long)size, g_vk.has.sparse_buffer ? ", backed in 2 MB granules on first use" : "");
 }
 
-// The NVN layer tells each pool's flags right after adding it (any backend; a pool this one does not mirror is ignored)
-void vkm_pool_flags(const void *mem, uint32_t flags) {
-    AcquireSRWLockShared(&g_lk);
-    for (int i = 0; i < g_npool; i++) if (g_pool[i]->key == mem) { g_pool[i]->nvn_flags = flags; break; }
-    ReleaseSRWLockShared(&g_lk);
+// ---------- Imported pools (the PS5) ----------
+// The console's GPU reaches the title's own memory at the CPU's address once that memory has GPU access, which importing it as host memory gives
+// (VK_EXT_external_memory_host; PS5_Mesa's radv_ps5_buffer_from_ptr). A CPU-visible pool imported so has the guest pages themselves as its buffer's
+// memory: nothing is copied to the device before a use (pool_sync) and nothing comes back after a GPU write (gpu_wrote, the shadows); the game and
+// the GPU share its bytes as on the console, where it is one memory too. MKW Pit Stop's PS5 port shares its pools with the GPU the same way
+// (a placed map there): races 22 -> 17.6 ms. Pools the CPU never reads or writes, and the runs of virtual pools (added without flags), stay
+// mirrored: their bytes are uploaded once and rarely change. The dirty tracker still write-protects these pages for the textures stored in them:
+// on the PS5 its protections keep the GPU's access (host/linux/windows.h VirtualProtect). NXRT_VK_IMPORT_POOLS=0 keeps every pool mirrored.
+// The import covers the pool rounded out to the import's alignment (the console's 16 KiB pages, while a Switch pool is only 4 KiB aligned): the
+// kernel backs and protects whole 16 KiB pages, so the padding around the pool inside its first and last page is backed and accessible like the
+// pool itself (dkb-ps5-recomp imports its pools the same way). The pool's buffer is bound at its own offset in the import. Called by vkm_pool_add
+// with g_lk held exclusively, before the pool is published; every refusal is counted (s_import_failed) and the pool stays a mirror
+static int pool_import(pool_t_ *p) {
+    uint64_t ilo = p->base & ~(g_import_align - 1), ihi = (p->base + p->size + g_import_align - 1) & ~(g_import_align - 1), in = ihi - ilo, at = p->base - ilo;
+    const char *why = NULL; int shared = 0;
+    if (p->nwin != 1) why = "split over several buffers";
+    else if (p->bound) why = "already backed";
+    // The import gives the whole range read-write GPU access (radv_ps5_memory_grant_gpu): over another live pool's pages that would undo the dirty
+    // tracker's write protection there, so a pool whose import would overlap another pool stays mirrored
+    for (int i = 0; !why && i < g_npool; i++) if (g_pool[i] != p && g_pool[i]->lo < ihi && ilo < g_pool[i]->hi) why = "its 16 KiB pages overlap another pool";
+#ifdef __PS5__
+    // shared before the grant: a protection change over the range from here on keeps the GPU's access (host/vm_ps5.c)
+    if (!why) { if (swr_ps5_gpu_range((void *)ilo, (size_t)in, 1)) shared = 1; else why = "the table of GPU-shared ranges is full, or a retiring pool still holds these pages"; }
+#endif
+    VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    VkExternalMemoryBufferCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ext, 0, p->size, g_usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
+    VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; VkMemoryRequirements mr = {0}; int type = -1;
+    if (why) {}
+    else if (vkGetMemoryHostPointerPropertiesEXT(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)ilo, &hp) != VK_SUCCESS) why = "no host pointer properties";
+    else if (vkCreateBuffer(g_vk.dev, &bci, NULL, &b) != VK_SUCCESS) why = "no buffer";
+    else {
+        vkGetBufferMemoryRequirements(g_vk.dev, b, &mr);
+        uint32_t bits = mr.memoryTypeBits & hp.memoryTypeBits;
+        VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(g_vk.pd, &mp);
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;   // the game's CPU writes it without flushes
+        for (uint32_t i = 0; i < mp.memoryTypeCount && type < 0; i++) if ((bits >> i & 1) && (mp.memoryTypes[i].propertyFlags & want) == want) type = (int)i;
+        if (type < 0) why = "no coherent memory type for an import";
+        else if (at + mr.size > in) why = "the buffer needs more than the import";
+        else if (mr.alignment && at % mr.alignment) why = "the pool's offset in its import is not aligned for the buffer";
+    }
+    if (!why) {
+        VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)ilo};
+        VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &imp, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, (g_usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? (void *)&af : (void *)&imp, in, (uint32_t)type};
+        if (vkAllocateMemory(g_vk.dev, &ai, NULL, &m) != VK_SUCCESS) why = "the import was refused (pages not committed?)";
+        else if (vkBindBufferMemory(g_vk.dev, b, m, at) != VK_SUCCESS) why = "bind failed";
+    }
+    if (why) {
+        atomic_fetch_add(&s_import_failed, 1);
+        static int said; if (said++ < 8) VKLOG("memory pool %p+%#llx stays mirrored: %s", p->key, (unsigned long long)(p->hi - p->lo), why);
+        if (m) vkFreeMemory(g_vk.dev, m, NULL);
+        if (b) vkDestroyBuffer(g_vk.dev, b, NULL);
+#ifdef __PS5__
+        if (shared) swr_ps5_gpu_range((void *)ilo, (size_t)in, 0);
+#endif
+        return 0;
+    }
+    (void)shared;
+    // the mirror's buffer is not published yet, so nothing was recorded against it, and it has no memory (p->bound)
+    vkr_bview_forget(p->buf[0]); vkDestroyBuffer(g_vk.dev, p->buf[0], NULL);
+    if (p->sparse) { free(p->gran); p->gran = NULL; p->ngran = 0; p->sparse = 0; }
+    p->buf[0] = b; p->win_lo[0] = 0; p->win_n[0] = p->size; p->imem = m; p->ilo = ilo; p->ihi = ihi; p->imported = 1; p->bound = p->size;
+    vk_name((uint64_t)b, VK_OBJECT_TYPE_BUFFER, "nvn memory pool (imported)");
+    atomic_fetch_add(&s_imported_pools, 1); atomic_fetch_add(&s_imported_bytes, p->size);
+    static int said; if (said++ < 8) VKLOG("memory pool %p+%#llx: imported, the guest pages are its memory (no copies)", p->key, (unsigned long long)(p->hi - p->lo));
+    return 1;
 }
+// 1 when [addr, addr+len) lies in an imported pool: the GPU's writes are already in guest memory
+static int addr_imported(uint64_t addr, uint64_t len) {
+    if (!g_import_align) return 0;
+    AcquireSRWLockShared(&g_lk); pool_t_ *p = pool_find((uintptr_t)addr, len ? len : 1); int r = p && p->imported; ReleaseSRWLockShared(&g_lk);
+    return r;
+}
+
 static _Atomic uint64_t s_wb_noacc_b;   // write-back bytes into pools the CPU cannot access (measured first; NXRT_VK_WB_NOACCESS=0 skips them)
 static int wb_skip(uint64_t addr, uint64_t len, int count) {   // 1: a GPU write into a CPU_NO_ACCESS pool, which the CPU never reads: no copy back
     AcquireSRWLockShared(&g_lk); pool_t_ *p = pool_find((uintptr_t)addr, len ? len : 1); int noacc = p && (p->nvn_flags & 1); ReleaseSRWLockShared(&g_lk);
@@ -390,6 +486,7 @@ int vkm_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
 // Sparse backing for [o, o+n) of the buffer: unbound granules get memory and are bound before anything is recorded against them (a bind is a queue
 // operation; it is waited for here, which happens once per 2 MB granule)
 static int pool_bind(pool_t_ *p, uint64_t o, uint64_t n) {
+    if (p->imported) return 0;
     if (!p->sparse) {
         if (p->bound) return 0;
         static SRWLOCK lk = SRWLOCK_INIT; int rc = 0;
@@ -601,7 +698,8 @@ static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *of
         // whole-memory test alone missed most uses. NXRT_VK_USE_FAST=2: only within a submission (as at first)
         int ok = g_seen[h].ep == ep && g_seen[h].gen == now;
         if (!ok && g_seen[h].ep != ep && g_use_fast == 2) g_seen[h].pool = NULL;
-        if (!ok && g_seen[h].pool) {   // what pool_sync would look at: each page against the stamp of its own copy (pgen above: the pool is still there)
+        if (!ok && g_seen[h].pool && g_seen[h].pool->imported) ok = 1;   // the guest pages are its memory: always current
+        else if (!ok && g_seen[h].pool) {   // what pool_sync would look at: each page against the stamp of its own copy (pgen above: the pool is still there)
             pool_t_ *p = g_seen[h].pool; uint64_t p0 = (addr - p->base) / PAGE, p1 = (addr + (len ? len : 1) - p->base + PAGE - 1) / PAGE;
             ok = p1 <= p->npages; for (uint64_t pg = p0; pg < p1 && ok; pg++) ok = !page_needs(p, pg);
         }
@@ -633,6 +731,10 @@ static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *of
     if (!ok) return 0;
     if (!recording) return 1;
     uint32_t ep = atomic_load(&g_sub_epoch); uint64_t gen = nvn_dirty_now();
+    if (p->imported) {   // nothing to copy: remembered so the next use of the range skips the lookup
+        g_seen[h] = (seen_t){.addr = addr, .len = len, .gen = gen, .ep = ep, .pgen = pgen, .buf = *buf, .off = *off, .pool = p};
+        return 1;
+    }
     if (g_seen_on && g_seen[h].addr == addr && g_seen[h].len == len && g_seen[h].pgen == pgen &&
         g_seen[h].ep == ep && g_seen[h].gen == gen) return 1;
     uint64_t p0 = (addr - p->base) / PAGE;
@@ -662,6 +764,7 @@ uint64_t vkm_sync_all(void) {
     for (int k = 0; k < g_npool && vkm_budget_left() && scanned < g_scan_pages; k++) {
         int i = (g_rr + k) % g_npool;
         pool_t_ *p = g_pool[i];
+        if (p->imported) { g_rr = (i + 1) % g_npool; continue; }   // nothing of it is ever behind
         uint64_t from = p->cursor < p->npages ? p->cursor : 0, to = from + (g_scan_pages - scanned), stop = from;
         uint64_t n = pool_sync(p, from, to, cb, vkm_budget_left(), &stop);
         vkm_budget_take(n); total += n; scanned += stop - from;
@@ -679,7 +782,7 @@ uint64_t vkm_sync_all(void) {
 static void gpu_pending(uint64_t a, uint64_t len, int d) {
     AcquireSRWLockShared(&g_lk);
     pool_t_ *p = pool_find((uintptr_t)a, len);
-    if (p && len) {
+    if (p && len && !p->imported) {   // (an imported pool never has GPU writes on their way to guest memory)
         uint64_t page = (a - p->base) / PAGE, end = (a + len - 1 - p->base) / PAGE + 1;
         if (d < 0) {
             for (; page < end; page++) if (atomic_fetch_sub(&p->gpu_pending[page], 1) == 1 && g_lz_mode > 0) lz_drop(p, page);
@@ -965,8 +1068,37 @@ static void wb_to_host(VkCommandBuffer cb) {
                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
 }
+// A GPU write into an imported pool lands in guest memory: visible to the CPU once the submission completes (any stage: shaders, copies, fills,
+// inline updates). The recording thread's submission gets one barrier at its end for all of them (vks_host_writes); another thread's command
+// buffer gets its own here
+int vks_host_writes(void);
+static void imported_to_host(VkCommandBuffer cb) {
+    if (vks_host_writes()) return;
+    vk_mem_barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+}
+// Once the GPU's write has landed, its pages count as written for the dirty tracker, as a mirror's write-back made them (wb_land): a texture stored
+// there is uploaded again (vk_tex.c refresh), and a mirrored pool over the same pages copies them again. The GPU cannot fault on these pages (it keeps
+// its access), so nothing else would tell. Only pages the tracker holds protected cost anything (dm_guest_write_prepare unprotects and stamps them)
+typedef struct { uint64_t addr, len; } imported_wrote_t;
+static void imported_landed(void *arg) {
+    imported_wrote_t *w = arg;
+    if (!atomic_load(&g_vk.lost)) dm_guest_write_prepare((void *)(uintptr_t)w->addr, (size_t)w->len);
+    free(w);
+}
+static void imported_wrote(VkCommandBuffer cb, uint64_t addr, uint64_t len) {
+    if (cb) imported_to_host(cb);
+    imported_wrote_t *w = malloc(sizeof *w);
+    if (!w) return;
+    w->addr = addr; w->len = len;
+    vks_post_fn(imported_landed, w);
+}
 static void gpu_wrote(uint64_t addr, uint64_t len, int batched) {
     if (wb_off()) return;
+    if (addr_imported(addr, len)) {   // the GPU wrote guest memory itself: nothing to copy
+        (void)batched;
+        if (len) imported_wrote(vks_cb(), addr, len);
+        return;
+    }
     wblog("rec", addr, len, 4, 0);
     if (wb_skip(addr, len, 1)) return;
     VkBuffer pb; VkDeviceSize po;
@@ -1009,7 +1141,7 @@ int vkm_wb_prepare(vkm_writeback *w) {
     VkBuffer pb; VkDeviceSize po; uint64_t len = w->n;
     VkCommandBuffer cb = vks_cb();
     if (w->land) { wb_plan_drop(w->land); w->land = NULL; }   // planned for an earlier dispatch that posted nothing (its copy is recorded: its room is not rewound)
-    if (wb_off() || wb_skip(w->a, len, 0)) return 0;
+    if (wb_off() || wb_skip(w->a, len, 0) || addr_imported(w->a, len)) return 0;   // (imported: gpu_wrote only makes its bytes visible)
     if (vkc_int("wb_whole", 0) || !cb || !len || !vkm_addr(w->a, len, &pb, &po) || !wr_init()) return 0;
     static uint64_t seen; static int every = -1; if (every < 0) every = vkc_int("wb_base_device_fail", 0);
     int gm = wb_gpu(), dev = wbd_on() != 0, gpu_ok = gm && wd_init();
@@ -1047,8 +1179,14 @@ void vkm_gpu_writebacks(vkm_writeback *ranges, int count) {
     wb_to_host(cb);
 }
 void vkm_wb_drop(vkm_writeback *ranges, int count) { for (int i = 0; i < count; i++) if (ranges[i].land) { wb_plan_drop(ranges[i].land); ranges[i].land = NULL; } }
-// Writes whose bytes the CPU knows (inline uniform updates, fills): the GPU writes the mirror in order, guest memory gets the same bytes at completion
-void vkm_cpu_also(uint64_t addr, uint64_t len, const void *data, int fill, uint32_t value) {
+// Writes whose bytes the CPU knows (inline uniform updates, fills): the GPU writes the mirror in order, guest memory gets the same bytes at completion.
+// An imported pool's guest memory is what the GPU writes; when nothing was recorded (no staging room for the copy) the CPU writes it at the
+// submission's completion like a mirror's (gpu_pending passes imported pools by), so the commands before it still read the old bytes
+void vkm_cpu_also(uint64_t addr, uint64_t len, const void *data, int fill, uint32_t value, int recorded) {
+    if (recorded && addr_imported(addr, len)) {   // the GPU's own write lands in guest memory, in order
+        if (len) imported_wrote(vks_cb(), addr, len);
+        return;
+    }
     wb_t *w = calloc(1, sizeof *w); w->addr = addr; w->len = len; w->kind = fill ? 2 : 1; w->fill = value;
     if (!fill) { uint8_t *c = malloc((size_t)len); memcpy(c, data, (size_t)len); w->cpu = c; }
     gpu_pending(addr, len, 1);
@@ -1087,6 +1225,8 @@ void vkm_frame_tick(uint64_t frame) {
           (double)(s.faults - prev.faults) / df, (s.fault_ns - prev.fault_ns) / 1e6 / df, (double)(s.preps - prev.preps) / df,
           (s.writeback_bytes - prev.writeback_bytes) / 1024.0 / df, (double)(s.wb_words - prev.wb_words) / df, (double)(s.wb_kept - prev.wb_kept) / df, (double)(s.wb_stale - prev.wb_stale) / df, (double)(s.wb_merged - prev.wb_merged) / df, (s.uncommitted_pages - prev.uncommitted_pages) * 4096.0 / 1048576.0 / df, (unsigned long long)s.hot_pages, (unsigned long long)s.staging_overflow,
           (unsigned long long)s.staging_waits, usage / 1048576.0, budget / 1048576.0, secs > 0 ? "" : "");
+    if (g_import_align) VKLOG("imported pools: %llu (%.1f MB), %llu left mirrored for want of an import", (unsigned long long)atomic_load(&s_imported_pools),
+                              atomic_load(&s_imported_bytes) / 1048576.0, (unsigned long long)atomic_load(&s_import_failed));
     if (wb_gpu()) { static uint64_t p0, p1, p2, p3; uint64_t a, b, c, d; vkm_wd_counts(&a, &b, &c, &d);
         VKLOG("wb_gpu per frame: %.1f ranges compared on the GPU, %.0f changed blocks came back; checked %llu ranges so far, %llu blocks differing from the CPU's comparison",
               (double)(a - p0) / df, (double)(b - p1) / df, (unsigned long long)c, (unsigned long long)d); p0 = a; p1 = b; p2 = c; p3 = d; (void)p2; (void)p3; }
@@ -1115,10 +1255,15 @@ int vkm_init(void) {
     if (g_vk.f12.bufferDeviceAddress) g_usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (g_vk.has.xfb) g_usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
     if (g_vk.has.cond_render) g_usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
-    VkPhysicalDeviceMaintenance4Properties m4 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+    VkPhysicalDeviceMaintenance4Properties m4 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, g_vk.has.ext_mem_host ? &hp : NULL};
     VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m4};
     vkGetPhysicalDeviceProperties2(g_vk.pd, &p2);
     g_max_buffer = m4.maxBufferSize;
+    if (g_vk.has.ext_mem_host && vkGetMemoryHostPointerPropertiesEXT && vkc_int("import_pools", 1)) {   // pool_import (the PS5 only enables the extension)
+        g_import_align = hp.minImportedHostPointerAlignment > IMPORT_PAGE ? hp.minImportedHostPointerAlignment : IMPORT_PAGE;
+        VKLOG("memory: CPU-visible pools are imported in place, rounded out to %llu KB (VK_EXT_external_memory_host): no copies for them", (unsigned long long)(g_import_align >> 10));
+    }
     e = getenv("NXRT_VK_MAX_BUFFER_MB");   // test switch: pretend the device's largest buffer is smaller (AMD's 2048, to try its pool windows on another card)
     if (e && atoi(e) > 0 && ((VkDeviceSize)atoi(e) << 20) < g_max_buffer) g_max_buffer = (VkDeviceSize)atoi(e) << 20;
     g_alias = g_vk.has.sparse_aliased && !(getenv("NXRT_VK_NO_ALIAS") && atoi(getenv("NXRT_VK_NO_ALIAS")));

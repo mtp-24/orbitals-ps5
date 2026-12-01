@@ -2,7 +2,8 @@
    Licensed under the GNU Affero General Public License v3.0, see LICENSE.txt and NOTICE.txt.
    Forks and derived works have to keep the credit to SwitchRecomp by MZ Labs and the startup screen. */
 /* Linux: the subset of Win32 the NVN layer (runtime/nvn) uses, over pthreads, mmap and POSIX files, so its files build
-   unchanged. Only on the include path of the Linux build (tools/build_nvn.py --linux). */
+   unchanged. Only on the include path of the Linux build (tools/build_nvn.py --linux) and of the PS5 build
+   (ps5/build_title.py), where the thread id, the polled join and the virtual memory have the console's own versions. */
 #ifndef SWR_LINUX_WINDOWS_H
 #define SWR_LINUX_WINDOWS_H
 #ifndef _GNU_SOURCE
@@ -27,6 +28,9 @@
 #include <signal.h>
 #include <wchar.h>
 #include <stddef.h>
+#ifdef __PS5__
+#include <pthread_np.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -116,7 +120,14 @@ typedef DWORD (WINAPI *LPTHREAD_START_ROUTINE)(LPVOID);
 static inline HANDLE CreateThread(void* sec, SIZE_T stack, LPTHREAD_START_ROUTINE fn, LPVOID arg, DWORD flags, LPDWORD tid){
   return (HANDLE)_beginthreadex(sec,(unsigned)stack,(swr_thread_fn)(void*)fn,arg,flags,(unsigned*)tid); }
 // cached per thread: a gettid system call each time cost the replay ~1 ms a frame on the Steam Deck (vks_upload_cb asks at every memory use)
+#ifdef __PS5__
+static inline DWORD GetCurrentThreadId(void){ static __thread DWORD t_tid; if (!t_tid) t_tid = (DWORD)pthread_getthreadid_np(); return t_tid; }
+/* a deadline already past: joins a thread that has ended, ETIMEDOUT for one still running (FreeBSD has no tryjoin) */
+static inline int swr_tryjoin_(pthread_t t){ struct timespec past={0,0}; return pthread_timedjoin_np(t,NULL,&past); }
+#else
 static inline DWORD GetCurrentThreadId(void){ static __thread DWORD t_tid; if (!t_tid) t_tid = (DWORD)syscall(SYS_gettid); return t_tid; }
+static inline int swr_tryjoin_(pthread_t t){ return pthread_tryjoin_np(t,NULL); }
+#endif
 static inline HANDLE GetCurrentThread(void){ return (HANDLE)0; }
 static inline HANDLE GetCurrentProcess(void){ return (HANDLE)0; }
 #define THREAD_PRIORITY_LOWEST -2
@@ -134,7 +145,7 @@ static inline HANDLE CreateEventW(void* sec, BOOL manual, BOOL init, const void*
 static inline BOOL SetEvent(HANDLE e){ swr_wh* h=(swr_wh*)e; pthread_mutex_lock(&h->m); h->set=1; pthread_cond_broadcast(&h->c); pthread_mutex_unlock(&h->m); return TRUE; }
 static inline BOOL ResetEvent(HANDLE e){ swr_wh* h=(swr_wh*)e; pthread_mutex_lock(&h->m); h->set=0; pthread_mutex_unlock(&h->m); return TRUE; }
 static inline DWORD WaitForSingleObject(HANDLE o, DWORD ms){ swr_wh* h=(swr_wh*)o; if(!h) return WAIT_FAILED;
-  if(h->kind==1){ if(ms!=INFINITE){ /* polled join */ for(DWORD w=0;;w++){ if(pthread_tryjoin_np(h->th,NULL)==0){ h->joined=1; return WAIT_OBJECT_0; } if(w>=ms) return WAIT_TIMEOUT; Sleep(1); } }
+  if(h->kind==1){ if(ms!=INFINITE){ /* polled join */ for(DWORD w=0;;w++){ if(swr_tryjoin_(h->th)==0){ h->joined=1; return WAIT_OBJECT_0; } if(w>=ms) return WAIT_TIMEOUT; Sleep(1); } }
     if(!h->joined){ pthread_join(h->th,NULL); h->joined=1; } return WAIT_OBJECT_0; }
   if(h->kind==4){ struct timespec t; int64_t d=(int64_t)(uint64_t)h->th; t.tv_sec=d/1000000000LL; t.tv_nsec=d%1000000000LL; while(clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&t,NULL)==EINTR); return WAIT_OBJECT_0; }
   pthread_mutex_lock(&h->m);
@@ -173,6 +184,24 @@ static inline BOOL FlsSetValue(DWORD k, PVOID v){ return pthread_setspecific((pt
 #define PAGE_GUARD 0x100
 typedef struct { PVOID BaseAddress, AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; } MEMORY_BASIC_INFORMATION;
 static inline int swr_prot_(DWORD p){ return p==PAGE_NOACCESS? PROT_NONE : p==PAGE_READONLY? PROT_READ : PROT_READ|PROT_WRITE; }
+#ifdef __PS5__
+/* host/vm_ps5.c: keeps the GPU's access where guest memory is shared with it (an imported pool, vk_mem.c) */
+BOOL swr_ps5_virtual_protect(LPVOID a, SIZE_T n, DWORD prot);
+int swr_ps5_gpu_range(void* a, size_t n, int shared);   /* 0: the table is full, the range is not shared */
+static inline BOOL VirtualProtect(LPVOID a, SIZE_T n, DWORD prot, DWORD* old){ if(old) *old=PAGE_READWRITE; return swr_ps5_virtual_protect(a,n,prot); }
+#else
+static inline BOOL VirtualProtect(LPVOID a, SIZE_T n, DWORD prot, DWORD* old){ if(old) *old=PAGE_READWRITE; return mprotect((void*)((uintptr_t)a&~(uintptr_t)4095),n+((uintptr_t)a&4095),swr_prot_(prot))==0; }
+#endif
+#ifdef __PS5__
+/* the console: anonymous mappings are charged to the title's small flexible budget and /proc does not exist, so
+   reservations and commits are the SDK's virtual ranges (direct memory) and queries ask the kernel (host/vm_ps5.c) */
+LPVOID swr_ps5_virtual_alloc(LPVOID a, SIZE_T n, DWORD type, DWORD prot);
+BOOL swr_ps5_virtual_free(LPVOID a, SIZE_T n, DWORD type);
+SIZE_T swr_ps5_virtual_query(LPCVOID a, MEMORY_BASIC_INFORMATION* mi);
+static inline LPVOID VirtualAlloc(LPVOID a, SIZE_T n, DWORD type, DWORD prot){ return swr_ps5_virtual_alloc(a,n,type,prot); }
+static inline BOOL VirtualFree(LPVOID a, SIZE_T n, DWORD type){ return swr_ps5_virtual_free(a,n,type); }
+static inline SIZE_T VirtualQuery(LPCVOID a, MEMORY_BASIC_INFORMATION* mi, SIZE_T sz){ (void)sz; return swr_ps5_virtual_query(a,mi); }
+#else
 static inline LPVOID VirtualAlloc(LPVOID a, SIZE_T n, DWORD type, DWORD prot){
   if(a && !(type&MEM_RESERVE)){ /* commit inside a reservation */ return mprotect(a,n,swr_prot_(prot))? NULL : a; }
   int pr= (type&MEM_COMMIT)? swr_prot_(prot) : PROT_NONE;
@@ -182,7 +211,6 @@ static inline BOOL VirtualFree(LPVOID a, SIZE_T n, DWORD type){
     if(!n){ FILE* f=fopen("/proc/self/maps","r"); char l[512]; uintptr_t lo,hi; while(f && fgets(l,sizeof l,f)) if(sscanf(l,"%lx-%lx",&lo,&hi)==2 && lo==(uintptr_t)a){ n=hi-lo; break; } if(f) fclose(f); }
     return n && munmap(a,n)==0; }
   return mprotect(a,n,PROT_NONE)==0 && madvise(a,n,MADV_DONTNEED)==0; }
-static inline BOOL VirtualProtect(LPVOID a, SIZE_T n, DWORD prot, DWORD* old){ if(old) *old=PAGE_READWRITE; return mprotect((void*)((uintptr_t)a&~(uintptr_t)4095),n+((uintptr_t)a&4095),swr_prot_(prot))==0; }
 /* the mapping (and its protection) that holds a, from /proc/self/maps: the fallback of VirtualQuery below. Reading that file walks every mapping under
    the kernel's mmap_lock, and the write tracker splits the guest memory into tens of thousands of them: each call cost milliseconds and waited on the
    game threads' page faults (v0.1.5-preview.2 on Linux: the replay thread waiting 3/4 of its time, the movie behind its sound). */
@@ -213,6 +241,7 @@ static inline SIZE_T VirtualQuery(LPCVOID a, MEMORY_BASIC_INFORMATION* mi, SIZE_
   uint64_t lo=0, hi=1; while(hi<(1u<<20) && swr_readable_pages_(x+hi*4096,1)==0){ lo=hi; hi*=2; }
   if(hi>=(1u<<20)) lo=hi; else while(hi-lo>1){ uint64_t m=(lo+hi)/2; if(swr_readable_pages_(x+m*4096,1)==0) lo=m; else hi=m; }
   mi->State=MEM_RESERVE; mi->Protect=PAGE_NOACCESS; mi->RegionSize=(SIZE_T)(hi>=(1u<<20)? lo : hi)*4096; return sizeof *mi; }
+#endif /* __PS5__ */
 static inline BOOL IsBadReadPtr(const void* p, uintptr_t n){ MEMORY_BASIC_INFORMATION mi; (void)n; return !VirtualQuery(p,&mi,sizeof mi) || mi.State!=MEM_COMMIT; }
 static inline void* _aligned_malloc(size_t n, size_t al){ void* p=NULL; return posix_memalign(&p,al<sizeof(void*)? sizeof(void*) : al,n)? NULL : p; }
 static inline void _aligned_free(void* p){ free(p); }

@@ -973,9 +973,10 @@ static void ubk_flush(VkCommandBuffer cb) {   // the pending updates into their 
     for (int i = 0; i < g_nubk; i++) {
         ubk_t *u = &g_ubk[i]; VkBuffer db; VkDeviceSize dof;
         if (vkm_use(u->d, u->n, &db, &dof)) {
+            int rec = 1;
             if (!(dof & 3) && !(u->n & 3) && u->n <= 65536) vkCmdUpdateBuffer(cb, db, dof, u->n, u->data);
-            else { VkBuffer sb; VkDeviceSize so; uint8_t *p = vkm_staging(u->n, 16, &sb, &so); if (p) { memcpy(p, u->data, (size_t)u->n); VkBufferCopy c = {so, dof, u->n}; vkCmdCopyBuffer(cb, sb, db, 1, &c); } }
-            vkm_cpu_also(u->d, u->n, u->data, 0, 0);
+            else { VkBuffer sb; VkDeviceSize so; uint8_t *p = vkm_staging(u->n, 16, &sb, &so); rec = p != NULL; if (p) { memcpy(p, u->data, (size_t)u->n); VkBufferCopy c = {so, dof, u->n}; vkCmdCopyBuffer(cb, sb, db, 1, &c); } }
+            vkm_cpu_also(u->d, u->n, u->data, 0, 0, rec);
         } else if (vkm_addr(u->d, u->n, NULL, NULL)) { dm_guest_write_prepare((void *)(uintptr_t)u->d, (size_t)u->n); memcpy((void *)(uintptr_t)u->d, u->data, (size_t)u->n); }
         free(u->data);
     }
@@ -1864,7 +1865,7 @@ void vkr_fill(uint64_t dst, uint64_t n, uint32_t value) {
     }
     PASS_END(); barrier_all(cb);
     vkCmdFillBuffer(cb, db, dof, n, value);
-    vkm_cpu_also(dst, n, NULL, 1, value);
+    vkm_cpu_also(dst, n, NULL, 1, value, 1);
 }
 void vkr_update(uint64_t d, uint64_t n, const uint8_t *data) {
     g_st.updates++;
@@ -1880,9 +1881,10 @@ void vkr_update(uint64_t d, uint64_t n, const uint8_t *data) {
     }
     if (ubstat_on()) { if (g_nubr == 256) { memmove(g_ubr, g_ubr + 1, sizeof g_ubr - sizeof *g_ubr); g_nubr--; } g_ubr[g_nubr].d = d; g_ubr[g_nubr].n = n; g_nubr++; }
     PASS_END(); barrier_all(cb);
+    int rec = 1;
     if (!(dof & 3) && !(n & 3) && n <= 65536) vkCmdUpdateBuffer(cb, db, dof, n, data);   // inline in the command buffer
-    else { VkBuffer sb; VkDeviceSize so; uint8_t *p = vkm_staging(n, 16, &sb, &so); if (p) { memcpy(p, data, (size_t)n); VkBufferCopy c = {so, dof, n}; vkCmdCopyBuffer(cb, sb, db, 1, &c); } }
-    vkm_cpu_also(d, n, data, 0, 0);
+    else { VkBuffer sb; VkDeviceSize so; uint8_t *p = vkm_staging(n, 16, &sb, &so); rec = p != NULL; if (p) { memcpy(p, data, (size_t)n); VkBufferCopy c = {so, dof, n}; vkCmdCopyBuffer(cb, sb, db, 1, &c); } }
+    vkm_cpu_also(d, n, data, 0, 0, rec);
 }
 
 // ---------- Texture copies and clears (nvn_mtl.m copy_b2t, copy_t2b, copy_t2t, clear_tex) ----------
@@ -2462,10 +2464,11 @@ static void shader_wait(const prog_t *pr, const uint8_t **scan) {
     scan_programs(*scan, 0, &budget, progs, &np, 1024);
     *scan = NULL;
     for (int i = 0; i < np; i++) if (progs[i] != pr) nk += prefetch_program(progs[i], keys + nk, 2048 - nk);
-    uint64_t t0 = now_ns();
+    extern volatile int g_swr_stalling; extern volatile unsigned long long g_swr_stall_ns;   // nvn_glue.c: the scripted test inputs' clock leaves it out
+    uint64_t t0 = now_ns(); g_swr_stalling = 1;
     int left = nxs_wait_keys((const char (*)[17])keys, nk, (uint64_t)g_shader_wait_ms * 1000000ull);
     uint64_t el = now_ns() - t0; n_waits++; waited_ns += el;
-    { extern volatile unsigned long long g_swr_stall_ns; g_swr_stall_ns += el; }   // nvn_glue.c: the scripted test inputs' clock leaves it out
+    g_swr_stall_ns += el; g_swr_stalling = 0;
     if (n_waits <= 20 || el > 1000000000ull || !(n_waits % 200))
         VKLOG("waited %.2f s for %d shader%s being translated (%d still missing)%s; %llu waits, %.1f s in all", el / 1e9, nk, nk > 1 ? "s" : "", left,
               left ? ": the rest of this list draws without them" : "", (unsigned long long)n_waits, waited_ns / 1e9);

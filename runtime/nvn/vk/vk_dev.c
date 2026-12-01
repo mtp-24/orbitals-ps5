@@ -198,6 +198,9 @@ int vk_dev_open(const vk_dev_opts *o, const char *const *inst_exts, uint32_t n_i
         {VK_NV_VIEWPORT_ARRAY_2_EXTENSION_NAME, &h->viewport_array2_nv}, {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, &h->push_descriptor},
         {VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, NULL},   // with the graphics pipeline library only
         {VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME, &h->checkpoints},   // vk_lost's report; NXRT_VK_CHECKPOINTS=0 leaves it off
+#ifdef __PS5__
+        {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, &h->ext_mem_host},   // pools imported in place (vk_mem.c pool_import): the console's GPU reaches guest memory at the CPU's address
+#endif
     };
     const char *ck = getenv("NXRT_VK_CHECKPOINTS");
     feat_any *fs[NEF]; const char *dexts[64]; uint32_t nd = 0;

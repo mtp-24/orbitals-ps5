@@ -87,15 +87,31 @@ void dm_fault_wp_register(int (*fn)(void *)) { g_wp = fn; }
 int dm_fault_is_wp(void *a) { return g_wp && g_wp(a); }
 void dm_guest_write_prepare(void *a, size_t n) { for (int i = 0; i < g_nprep; i++) g_prep[i](a, n); }
 
-#ifdef __linux__
-/* Linux: the same order from a SIGSEGV handler; anything else goes on to the runtime's own handler */
+#if defined(__linux__) || defined(__PS5__)
+/* Linux and the PS5: the same order from a SIGSEGV handler; anything else goes on to the runtime's own handler. The
+   page-fault error code's bit 1 is a write; FreeBSD names the machine context's registers mc_* */
+#ifdef __PS5__
+#define UC_ERR(uc) ((uc)->uc_mcontext.mc_err)
+#define UC_RESUME(uc, rbp, rip, rsp) ((uc)->uc_mcontext.mc_rbp = (register_t)(rbp), (uc)->uc_mcontext.mc_rip = (register_t)(rip), (uc)->uc_mcontext.mc_rsp = (register_t)(rsp))
+#else
+#define UC_ERR(uc) ((uc)->uc_mcontext.gregs[REG_ERR])
+#define UC_RESUME(uc, rbp, rip, rsp) ((uc)->uc_mcontext.gregs[REG_RBP] = (greg_t)(rbp), (uc)->uc_mcontext.gregs[REG_RIP] = (greg_t)(rip), (uc)->uc_mcontext.gregs[REG_RSP] = (greg_t)(rsp))
+#endif
 static struct sigaction g_old_segv;
+#ifdef __PS5__
+int plat_stack_grow(void *addr, int not_present);   /* runtime/plat_ps5.c: a thread stack growing into its reserved part */
+#endif
 static void segv_nvn(int sig, siginfo_t *si, void *ucv) {
     ucontext_t *uc = (ucontext_t *)ucv; void *a = si->si_addr;
-    int wr = (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0;
+#ifdef __PS5__
+    /* first, as the Windows handler gives lazily committed memory its chance: a guarded read that grows the stack is not
+       a failed read */
+    if (plat_stack_grow(a, !(UC_ERR(uc) & 1))) return;
+#endif
+    int wr = (UC_ERR(uc) & 2) != 0;
     for (int i = 0; i < g_nhook; i++) if (g_hook[i](a, wr, ucv)) return;
     void **b = nvn_guard_cur;
-    if (b) { uc->uc_mcontext.gregs[REG_RBP] = (greg_t)b[0]; uc->uc_mcontext.gregs[REG_RIP] = (greg_t)b[1]; uc->uc_mcontext.gregs[REG_RSP] = (greg_t)b[2]; return; }
+    if (b) { UC_RESUME(uc, b[0], b[1], b[2]); return; }
     if (g_old_segv.sa_flags & SA_SIGINFO) { if (g_old_segv.sa_sigaction) g_old_segv.sa_sigaction(sig, si, ucv); return; }
     if (g_old_segv.sa_handler == SIG_DFL || g_old_segv.sa_handler == SIG_IGN) { signal(sig, SIG_DFL); return; }
     g_old_segv.sa_handler(sig);
@@ -120,7 +136,7 @@ void nvn_host_init(void) { g_t0_ns = now_ns(); AddVectoredExceptionHandler(1, ve
 void dm_gfx_shot_at(const char *path) { if (dm_gfx_ctl.shot_at) dm_gfx_ctl.shot_at(path); }
 
 /* The clock and sleep of plat.h */
-#ifdef __linux__
+#if defined(__linux__) || defined(__PS5__)
 uint64_t plat_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 uint64_t plat_realtime_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 void plat_sleep_ns(uint64_t ns) { struct timespec t = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)}; while (nanosleep(&t, &t) && errno == EINTR); }

@@ -587,7 +587,7 @@ static u64 ro_map(u64 nro, u64 nro_size, u64 bss, u64 bss_size){
     if(m->is_nro==2 && !memcmp(m->build_id,h+0x40,32) && tot<=m->size){ mi=m; break; } }
   if(mi && !mem_map(mi->base,tot,MS_CODE,PERM_RW)) base=mi->base;
   if(!base){ u64 lo=(g_code_hi+0x1FFFFFull)&~0x1FFFFFull;
-    for(int tries=0;tries<8 && !base;tries++){ u64 a=mem_find_free(lo,HEAP_BASE,tot+0x2000,0x200000); if(!a) break;
+    for(int tries=0;tries<8 && !base;tries++){ u64 a=mem_find_free(lo,CODE_END,tot+0x2000,0x200000); if(!a) break;
       if(!mem_map(a,tot,MS_CODE,PERM_RW)) base=a; else lo=a+0x200000; } }
   if(!base) return 0;
   memcpy(GP(base),GP(nro),nro_size);
@@ -722,7 +722,7 @@ static int auddev_disp(SvcObj* o, IpcCtx* c){ (void)o;
     case 2: case 8: out32(c,0x3F800000); return 0;
     case 3: case 10: case 13: { u64 a,s; if(buf_out(c,0,&a,&s) && a){ memset(GP(a),0,s); strncpy((char*)GP(a),nm,s); } return 0; }
     case 4: case 11: case 12: { KEvent* e=kevent_new("audio device",0); e->signaled=1; out_copy_h(c,ev_handle(e)); return 0; }
-    case 5: out32(c,2); return 0;
+    case 5: out32(c,(u32)swr_audio_output_channels()); return 0;   /* GetActiveChannelCount: 6 once a 5.1 output is open */
   }
   return 0; }
 
@@ -798,8 +798,9 @@ static float smx_sample(const u8* p, u32 f){
   }
   return 0; }
 
-/* call with g_smx_lk held: take up to `frames` frames from the ring into the stereo mix */
-static u32 smx_pull(SmxStream* s, float* mix, u32 frames){
+/* call with g_smx_lk held: take up to `frames` frames from the ring into the mix of oc channels: stereo, or 5.1 (FL FR
+   FC LFE BL BR), where a 5.1 stream goes as it is and a stereo one to the front pair */
+static u32 smx_pull(SmxStream* s, float* mix, u32 frames, u32 oc){
   if(!s->opened || !s->cap || !s->stride) return 0;
   u64 rp=s->buf+64+4, wp=s->buf+4096+4;
   u32 r=gr32(rp), w=gr32(wp);
@@ -811,10 +812,14 @@ static u32 smx_pull(SmxStream* s, float* mix, u32 frames){
     const u8* f=base+(u64)((r+i)%s->cap)*s->stride;
     float ch[8]={0}; u32 n=s->channels<8? s->channels : 8;
     for(u32 j=0;j<n;j++) ch[j]=smx_sample(f+j*s->bps,s->format);
+    if(oc==6 && n>=6){
+      for(u32 j=0;j<6;j++){ float v=ch[j]*s->gain; mix[i*6+j]+=v; if(fabsf(v)>s->peak) s->peak=fabsf(v); }
+      continue;
+    }
     float l=ch[0], rr= n>1? ch[1] : ch[0];
     if(n>=6){ l+=.70710678f*(ch[2]+ch[4])+.5f*ch[3]; rr+=.70710678f*(ch[2]+ch[5])+.5f*ch[3]; }
     l*=s->gain; rr*=s->gain;
-    mix[i*2]+=l; mix[i*2+1]+=rr;
+    mix[i*oc]+=l; mix[i*oc+1]+=rr;
     float a=fabsf(l)>fabsf(rr)? fabsf(l) : fabsf(rr); if(a>s->peak) s->peak=a;
   }
   if(take){ gw32(rp,(r+take)%s->cap); s->consumed+=take; }
@@ -824,8 +829,9 @@ static u32 smx_pull(SmxStream* s, float* mix, u32 frames){
 /* the virtual output device: 240 frames every 5 ms of guest time, the same quantum as the renderer */
 static void smx_tick(void){
   extern u64 guest_ns(void); u64 now=guest_ns();
+  const u32 oc=(u32)swr_audio_output_channels();
   for(int round=0; round<8; round++){
-    float mix[SWR_AUDIO_FRAMES*2];
+    float mix[SWR_AUDIO_FRAMES*6];
     int active=0;
     pm_lock(&g_smx_lk);
     for(SmxStream* s=g_smx;s;s=s->next) if(s->opened) active=1;
@@ -835,7 +841,7 @@ static void smx_tick(void){
     memset(mix,0,sizeof mix);
     for(SmxStream* s=g_smx;s;s=s->next){
       if(!s->opened) continue;
-      smx_pull(s,mix,SWR_AUDIO_FRAMES);
+      smx_pull(s,mix,SWR_AUDIO_FRAMES,oc);
       /* the SDK writes when its data event says there is room */
       if(s->data_ev) kevent_signal(s->data_ev);
       if(!s->stat_time || now-s->stat_time>=5000000000ull){
@@ -848,7 +854,7 @@ static void smx_tick(void){
     u64 end=g_smx_deadline+5000000ull;
     g_smx_deadline=end;
     pm_unlock(&g_smx_lk);
-    swr_audio_submit_at(mix,SWR_AUDIO_FRAMES,end);
+    swr_audio_submit_channels(mix,SWR_AUDIO_FRAMES,oc,end);
   }
 }
 

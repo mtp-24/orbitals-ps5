@@ -4,11 +4,15 @@
 #include "rt.h"
 #define SWR_AUDIO_FRAMES 240
 extern int g_opt_audio_slowdown;
+extern int g_opt_audio_channels;   /* ini audio_channels: 2, or 6 for 5.1 where the host outputs it (PS5) */
 void swr_audio_init(void);
 int swr_audio_volume(void);
 void swr_audio_volume_set(int percent);
 void swr_audio_set_low_latency(int on);
+int swr_audio_output_channels(void);   /* 2, or 6 once a 5.1 device is open: what the game is told */
 void swr_audio_submit_at(const float* stereo, unsigned frames, u64 sample_end);
+/* frames of 2 or 6 (FL FR FC LFE BL BR) channels, converted to the output's */
+void swr_audio_submit_channels(const float* samples, unsigned frames, unsigned channels, u64 sample_end);
 int swr_audio_read_pcm16(u64 address,unsigned frames,unsigned channels,float volume,float* stereo);
 void swr_audio_begin_update(SvcObj* o,unsigned blocks);
 void swr_audio_configure_effects(SvcObj* o,const u8* effects,u32 count,u32 stride);

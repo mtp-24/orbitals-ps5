@@ -50,6 +50,12 @@ static PMutex host_lock,queue_lock; static int host_ready,host_tried;
 static SwrAudioQueue output_queue;
 static int host_stop,worker_running;
 int g_opt_audio_slowdown=1;
+/* audio_channels: 6 asks for 5.1 where the host can output it (PS5 today); the game is told 6 channels only once the
+   device has opened with them (out_channels). The console cannot tell what the TV or receiver takes, so stereo stays
+   the default and the player chooses */
+int g_opt_audio_channels=2;
+static unsigned out_channels=2;   /* the output queue's and the device's channels: 2, or 6 (FL FR FC LFE BL BR) */
+int swr_audio_output_channels(void){ return (int)out_channels; }
 static int audio_stopping(void){ return __atomic_load_n(&host_stop,__ATOMIC_ACQUIRE) || g_quit; }
 #if defined(_WIN32)
 #define HOST_N 16
@@ -62,6 +68,33 @@ static int host_open(void){ WAVEFORMATEX f; memset(&f,0,sizeof f); f.wFormatTag=
   for(int i=0;i<HOST_N;i++){ memset(&hdr[i],0,sizeof hdr[i]); hdr[i].lpData=(LPSTR)host_pcm[i]; hdr[i].dwBufferLength=sizeof host_pcm[i];
     if(waveOutPrepareHeader(device,&hdr[i],sizeof hdr[i])){ device_close(); return 0; }}
   LOG("audio: Windows waveOut, 48000 Hz stereo PCM16 enabled\n"); return 1;
+}
+#elif defined(__PS5__)
+/* PS5: sceAudioOut main port, blocking output for pacing. 5.1 goes to an 8-channel port as FL FR FC LFE BL BR with the
+   side pair silent; the system maps it to the HDMI output its Audio Format setting chooses (MKW Pit Stop's
+   platform/ps5_audio.c, played clean on a console). */
+int sceAudioOutInit(void);
+int sceAudioOutOpen(int32_t user_id, int32_t type, int32_t index,
+                    uint32_t grain, uint32_t rate, uint32_t format);
+int sceAudioOutOutput(int32_t port, const void* samples);
+int sceAudioOutClose(int32_t port);
+#define PS5_AUDIO_GRAIN 256
+enum { PS5_S16_STEREO = 1, PS5_S16_8CH = 2 };
+static int32_t ps5_port = -1;
+static unsigned ps5_port_channels = 2;
+static void device_close(void){ if(ps5_port >= 0){ sceAudioOutClose(ps5_port); ps5_port = -1; } }
+static int host_open(void){
+  int rc = sceAudioOutInit();
+  if(rc < 0 && rc != (int)0x8026000e){ WARN("audio: sceAudioOutInit failed 0x%08x\n",(unsigned)rc); return 0; }
+  if(g_opt_audio_channels == 6){
+    ps5_port = sceAudioOutOpen(0xff/*SYSTEM*/, 0/*MAIN*/, 0, PS5_AUDIO_GRAIN, 48000, PS5_S16_8CH);
+    if(ps5_port >= 0){ ps5_port_channels = 8; out_channels = 6; }
+    else WARN("audio: PS5 8-channel port refused (0x%08x), stereo\n",(unsigned)ps5_port);
+  }
+  if(ps5_port < 0) ps5_port = sceAudioOutOpen(0xff/*SYSTEM*/, 0/*MAIN*/, 0, PS5_AUDIO_GRAIN, 48000, PS5_S16_STEREO);
+  if(ps5_port < 0){ WARN("audio: sceAudioOutOpen failed 0x%08x\n",(unsigned)ps5_port); return 0; }
+  LOG("audio: PS5 sceAudioOut port %d, 48000 Hz %s PCM16 enabled\n", ps5_port, out_channels == 6 ? "5.1 (8-channel port)" : "stereo");
+  return 1;
 }
 #else
 /* SDL2 is optional and loaded at run time, same as the linux controller backend */
@@ -79,8 +112,10 @@ static int host_open(void){ setenv("SDL_NO_SIGNAL_HANDLERS","1",0);   /* SIGTERM
   sdl.pause(device,0); LOG("audio: SDL2, 48000 Hz stereo PCM16 enabled\n"); return 1;
 }
 #endif
+/* samples: frames of out_channels channels */
 static void host_write(const float* samples,unsigned frames){
   if(!frames || frames>SWR_AUDIO_FRAMES) return;
+  const unsigned nc=out_channels;
   pm_lock(&host_lock); if(!host_tried){ host_tried=1; host_ready=host_open(); }if(!host_ready){ pm_unlock(&host_lock); return; }
 #if defined(_WIN32)
   unsigned k=host_next; WAVEHDR* h=&hdr[k];
@@ -94,17 +129,21 @@ static void host_write(const float* samples,unsigned frames){
   }
   if(audio_stopping()){ pm_unlock(&host_lock); return; }
   i16* dst=host_pcm[k];
+#elif defined(__PS5__)
+  /* sceAudioOutOutput blocks until the hardware takes the grain, so no queue-depth check needed. */
+  if(audio_stopping()){ pm_unlock(&host_lock); return; }
+  i16 dst[SWR_AUDIO_FRAMES*SWR_AQ_MAX_CHANNELS];
 #else
   while(sdl.queued(device)>48000*4/20 && !audio_stopping()) plat_sleep_ns(1000000);
   if(audio_stopping()){ pm_unlock(&host_lock); return; }
   i16 dst[SWR_AUDIO_FRAMES*2];
 #endif
-  host_gain=swr_audio_gain(samples,frames,host_gain);
+  host_gain=swr_audio_gain_channels(samples,frames,nc,host_gain);
   /* Host volume is applied after the limiter. The mixer, recordings and PCM diagnostics keep their original levels. */
   int percent=host_force_mute?0:swr_audio_volume();
   float output_gain=host_gain*((float)percent/100.f);
-  if(!percent) memset(dst,0,(size_t)frames*4);
-  else for(unsigned i=0;i<frames*2;i++){ float x=samples[i]*output_gain; if(!isfinite(x)) x=0; if(x>1) x=1; if(x< -1) x=-1; dst[i]=(i16)lrintf(x*32767); }
+  if(!percent) memset(dst,0,(size_t)frames*nc*sizeof *dst);
+  else for(unsigned i=0;i<frames*nc;i++){ float x=samples[i]*output_gain; if(!isfinite(x)) x=0; if(x>1) x=1; if(x< -1) x=-1; dst[i]=(i16)lrintf(x*32767); }
 #if defined(_WIN32)
   h->dwBufferLength=frames*4; MMRESULT r;
   unsigned errors=0;
@@ -113,6 +152,25 @@ static void host_write(const float* samples,unsigned frames){
     plat_sleep_ns(5000000);
   }
   if(!r) host_next=(k+1)%HOST_N;
+#elif defined(__PS5__)
+  /* 240-frame blocks → 256-frame grains: accumulate and flush. 5.1 frames take the 8-channel port's first six
+     channels, the side pair stays silent */
+  { static i16 acc[PS5_AUDIO_GRAIN*8] __attribute__((aligned(64))); static unsigned acc_n;   /* aligned as the template's port and MKW Pit Stop's */
+    const unsigned pc=ps5_port_channels;
+    unsigned pos=0;
+    while(pos<frames){
+      unsigned take=frames-pos; if(take>PS5_AUDIO_GRAIN-acc_n) take=PS5_AUDIO_GRAIN-acc_n;
+      for(unsigned i=0;i<take;i++){
+        i16* o=acc+(size_t)(acc_n+i)*pc; const i16* s=dst+(size_t)(pos+i)*nc;
+        for(unsigned c=0;c<pc;c++) o[c]= c<nc? s[c] : 0;
+      }
+      acc_n+=take; pos+=take;
+      if(acc_n>=PS5_AUDIO_GRAIN){
+        sceAudioOutOutput(ps5_port, acc);
+        acc_n=0;
+      }
+    }
+  }
 #else
   while(sdl.queue(device,dst,frames*4)!=0 && !audio_stopping()) plat_sleep_ns(5000000);
 #endif
@@ -129,14 +187,15 @@ static void audio_output_worker(void* unused){
   while(!audio_stopping()){
     u64 now=plat_ns();
     if(now<next){ u64 left=next-now; plat_sleep_ns((i64)(left>1000000?1000000:left)); continue; }
-    float pcm[SWR_AUDIO_FRAMES*2];
+    float pcm[SWR_AUDIO_FRAMES*SWR_AQ_MAX_CHANNELS];
     pm_lock(&queue_lock); swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);
     unsigned queued=output_queue.count; double rate=output_queue.rate; pm_unlock(&queue_lock);
     host_write(pcm,SWR_AUDIO_FRAMES);
-    /* diagnostics: what the device gets (SWR_AUDIO_DUMP=file, raw float32 stereo 48 kHz) and the queue depth */
+    /* diagnostics: what the device gets (SWR_AUDIO_DUMP=file, raw float32 48 kHz of out_channels channels) and the
+       queue depth */
     { static FILE* dump; static int tried; static u64 ticks,depth_sum; static unsigned depth_max; static double rate_min=1;
       if(!tried){ tried=1; const char* p=getenv("SWR_AUDIO_DUMP"); if(p && *p) dump=fopen(p,"wb"); }
-      if(dump) fwrite(pcm,sizeof(float)*2,SWR_AUDIO_FRAMES,dump);
+      if(dump) fwrite(pcm,sizeof(float)*out_channels,SWR_AUDIO_FRAMES,dump);
       ticks++; depth_sum+=queued; if(queued>depth_max) depth_max=queued; if(rate<rate_min) rate_min=rate;
       if(ticks%1000==0){ LOG("audio: output queue %.1f ms average, %.1f ms max, playback rate min %.4f over 5 s, %.1f ms of silence skipped\n",
                              depth_sum/1000.0/48.0,depth_max/48.0,rate_min,output_queue.skipped/48.0); depth_sum=0; depth_max=0; rate_min=1; } }
@@ -168,7 +227,7 @@ void swr_audio_init(void){
   }
   pm_init(&host_lock); pm_init(&queue_lock);
   host_tried=1; host_ready=host_open();
-  if(host_ready && swr_aq_init(&output_queue,48000)){
+  if(host_ready && swr_aq_init_channels(&output_queue,48000,out_channels)){
     __atomic_store_n(&worker_running,1,__ATOMIC_RELEASE);
     if(plat_thread(audio_output_worker,NULL,256*1024)){
       __atomic_store_n(&worker_running,0,__ATOMIC_RELEASE);
@@ -188,23 +247,41 @@ void swr_audio_set_low_latency(int on){
   __atomic_store_n(&host_inflight,on? 8u : (unsigned)HOST_N,__ATOMIC_RELAXED);
 #endif
 }
-void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end){
-  if(!frames || frames>SWR_AUDIO_FRAMES || audio_stopping()) return;
+/* 5.1 (FL FR FC LFE BL BR) to stereo, the mix Switch 2 streams were always folded with here */
+static void downmix_51(const float* in,float* stereo,unsigned frames){
+  for(unsigned i=0;i<frames;i++){ const float* f=in+i*6;
+    stereo[i*2]=f[0]+.70710678f*(f[2]+f[4])+.5f*f[3]; stereo[i*2+1]=f[1]+.70710678f*(f[2]+f[5])+.5f*f[3]; } }
+void swr_audio_submit_channels(const float* samples,unsigned frames,unsigned channels,u64 sample_end){
+  if(!frames || frames>SWR_AUDIO_FRAMES || (channels!=2 && channels!=6) || audio_stopping()) return;
+  float stereo[SWR_AUDIO_FRAMES*2], wide[SWR_AUDIO_FRAMES*6];
+  const float* as_stereo=samples;
+  if(channels==6){ downmix_51(samples,stereo,frames); as_stereo=stereo; }
 #if defined(SWR_RECORD_AUDIO)
   /* the recording keeps the original samples on the game/video timeline. only what you hear live gets stretched,
      F7 never encodes the slowed down audio */
-  {extern void rec_audio(const float*,unsigned,u64); rec_audio(samples,frames,sample_end); }
+  {extern void rec_audio(const float*,unsigned,u64); rec_audio(as_stereo,frames,sample_end); }
+#else
+  (void)sample_end;
 #endif
   if(!host_ready) return;
-  if(!__atomic_load_n(&worker_running,__ATOMIC_ACQUIRE)){ host_write(samples,frames); return; }
+  /* into the output's channels: stereo sources play on the front pair of a 5.1 output */
+  const float* out=as_stereo;
+  if(out_channels==6){
+    if(channels==6) out=samples;
+    else { memset(wide,0,(size_t)frames*6*sizeof *wide);
+      for(unsigned i=0;i<frames;i++){ wide[i*6]=samples[i*2]; wide[i*6+1]=samples[i*2+1]; }
+      out=wide; }
+  }
+  if(!__atomic_load_n(&worker_running,__ATOMIC_ACQUIRE)){ host_write(out,frames); return; }
   unsigned done=0;
   while(done<frames && !audio_stopping()){
     pm_lock(&queue_lock);
     if(audio_stopping()){ pm_unlock(&queue_lock); break; }
-    unsigned accepted=swr_aq_push(&output_queue,samples+done*2,frames-done); pm_unlock(&queue_lock);
+    unsigned accepted=swr_aq_push(&output_queue,out+(size_t)done*out_channels,frames-done); pm_unlock(&queue_lock);
     done+=accepted; if(done<frames) plat_sleep_ns(1000000);
   }
 }
+void swr_audio_submit_at(const float* samples,unsigned frames,u64 sample_end){ swr_audio_submit_channels(samples,frames,2,sample_end); }
 #define NV 4096
 #define NM 64
 #define NC 24

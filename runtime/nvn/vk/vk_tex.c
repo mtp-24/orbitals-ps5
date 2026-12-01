@@ -128,7 +128,7 @@ void vkt_log_stats(void) {
     VKLOG("textures: %llu images, %llu MB; last 5 s: %llu uploads, %llu MB, %.0f ms in upload (ASTC %.0f ms, %.1f Mtexels), %llu allocations %.0f ms; device memory %llu of %llu MB, tiles %llu MB", (unsigned long long)atomic_load(&s_images), (unsigned long long)(atomic_load(&s_bytes) >> 20),
           (unsigned long long)(u - pu), (unsigned long long)((b - pb) >> 20), (n - pn) / 1e6, (st.fast_ns - pat) / 1e6, (st.fast_texels - pa) / 1e6, (unsigned long long)(ac - pac), (a - (uint64_t)0) / 1e6 * 0 + (double)0, (unsigned long long)(use >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(g_sp.live * SP_TILE >> 20));
     pu = u; pb = b; pn = n; pat = st.fast_ns; pa = st.fast_texels; pac = ac;
-    { void vks_wait_report(void), kernel_svc_report(void), vk_memreport_log(void); vks_wait_report(); kernel_svc_report(); vk_memreport_log(); }
+    { void vks_wait_report(void), kernel_svc_report(void), vk_memreport_log(void), vkp_liveness_report(void); vks_wait_report(); vkp_liveness_report(); kernel_svc_report(); vk_memreport_log(); }
     { uint64_t rt = 0, cmp = 0, oth = 0, sysb = 0, rts = 0, age[5] = {0}, cage[5] = {0}; uint32_t big = 0, nrt = 0, nrts = 0; AcquireSRWLockShared(&g_lk);
       for (uint32_t i = 0; i < g_share.cap; i++) { vkt_image *o = g_share.vals[i]; if (!o || o->sp) continue;
           uint64_t z = o->alloc.size; if (o->alloc.sys) { sysb += z; if (o->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) { rts += z; nrts++; } continue; }

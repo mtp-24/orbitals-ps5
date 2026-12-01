@@ -350,8 +350,8 @@ def romfs_nros(romfs):
     return out
 
 
-def load_program(entry):
-    """-> (modules sorted with bases assigned, npdm bytes, romfs path or bytes)"""
+def load_program(entry, code_base=CODE_BASE):
+    """-> (modules sorted with bases assigned from code_base, npdm bytes, romfs path or bytes)"""
     mods = []; npdm = None; romfs = None
     if os.path.isfile(entry) and entry.lower().endswith('.nro'):
         m = load_nro(entry); mods = [m]; romfs = nro_romfs(m)
@@ -369,7 +369,7 @@ def load_program(entry):
         for c in ('romfs', 'RomFS'):
             if os.path.isdir(os.path.join(root, c)): romfs = os.path.join(root, c)
         mods += romfs_nros(romfs)
-    base = CODE_BASE
+    base = code_base
     for m in mods:
         m.base = base
         base += m.size + PAGE      # guard page

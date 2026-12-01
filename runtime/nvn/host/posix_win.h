@@ -4,8 +4,9 @@
    Mutexes are not recursive, as nxnative's default pthread mutexes are not. */
 #ifndef NXRT_POSIX_WIN_H
 #define NXRT_POSIX_WIN_H
-#ifdef __linux__
-/* Linux: the real POSIX, plus the few non-Linux names the ported files use (host/linux/windows.h has the Win32 side) */
+#if defined(__linux__) || defined(__PS5__)
+/* Linux and the PS5 (FreeBSD): the real POSIX, plus the few non-Linux names the ported files use (host/linux/windows.h
+   has the Win32 side) */
 #include <windows.h>
 #include <pthread.h>
 #include <errno.h>
@@ -165,5 +166,5 @@ static inline int mergesort(void *base, size_t n, size_t sz, int (*cmp)(const vo
 }
 #define funlockfile _unlock_file
 
-#endif /* __linux__ */
+#endif /* __linux__ || __PS5__ */
 #endif

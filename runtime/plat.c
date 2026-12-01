@@ -75,6 +75,8 @@ int plat_thread(PThreadFn fn, void* arg, size_t stack){
 
 void plat_thread_exit(void){ _endthreadex(0); }
 
+void plat_exit(int code, int run_atexit){ if(run_atexit) exit(code); _exit(code); }
+
 static LONG g_hires;
 
 void plat_sleep_ns(i64 ns){
@@ -662,6 +664,8 @@ int plat_thread(PThreadFn fn, void* arg, size_t stack){
   pthread_attr_setdetachstate(&at,PTHREAD_CREATE_DETACHED); pthread_t t; int r=pthread_create(&t,&at,tstart,a); pthread_attr_destroy(&at); return r? -1 : 0; }
 
 void plat_thread_exit(void){ pthread_exit(NULL); }
+
+void plat_exit(int code, int run_atexit){ if(run_atexit) exit(code); _exit(code); }
 
 void plat_sleep_ns(i64 ns){ if(ns<=0){ sched_yield(); return; } struct timespec ts={ns/1000000000,ns%1000000000}; while(nanosleep(&ts,&ts)==-1 && errno==EINTR); }
 

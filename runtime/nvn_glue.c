@@ -14,6 +14,8 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__PS5__)
+#include <pthread_np.h>
 #else
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -22,6 +24,7 @@
 static u64 g_run0;
 unsigned long long swr_run_ns(void){ if(!g_run0) g_run0=plat_ns(); return plat_ns()-g_run0; }
 volatile u32 g_swr_present_seq;
+volatile int g_swr_stalling;   /* 1 while the renderer waits for a shader (vk_replay.c shader_wait): the test input clock stands still */
 volatile unsigned long long g_swr_stall_ns;   /* the renderer's waits for shaders being translated (vk_replay.c shader_wait): the test input clock leaves them out */
 volatile u64 g_frame_mode;          /* 0: the game's own present interval */
 int g_opt_tile_skip=-1;
@@ -57,6 +60,8 @@ int swr_trace_request(void){
 static u32 tr_tid(void){
 #ifdef _WIN32
   return (u32)GetCurrentThreadId();
+#elif defined(__PS5__)
+  return (u32)pthread_getthreadid_np();
 #else
   return (u32)syscall(SYS_gettid);
 #endif
@@ -116,5 +121,9 @@ void plat_mkdir_for(const char* path){
     *q=c; } }
 #ifndef _WIN32
 #include <pthread.h>
+#ifdef __PS5__
+void plat_thread_name(const char* n){ char b[16]; snprintf(b,sizeof b,"%s",n? n : ""); pthread_set_name_np(pthread_self(),b); }
+#else
 void plat_thread_name(const char* n){ char b[16]; snprintf(b,sizeof b,"%s",n? n : ""); pthread_setname_np(pthread_self(),b); }
+#endif
 #endif

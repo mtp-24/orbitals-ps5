@@ -141,7 +141,8 @@ def gen_module(prog, mods, npdm, outdir, title, chunk_instrs, say):
     L.append(codegen.gen_interp(step_mode=False))
     L.append('GuestFn swr_interp_entry;')
     L.append('static const GuestFn FNS[%d]={%s};' % (max(1, len(names)), ','.join(names) or '0'))
-    L.append('static const u32 ENT_OFF[%d]={%s};' % (max(1, len(ents)), ','.join('%d' % (a - nxloader.CODE_BASE) for a, _ in ents) or '0'))
+    code_base = mods[0].base   # nxloader.load_program places the modules from it
+    L.append('static const u32 ENT_OFF[%d]={%s};' % (max(1, len(ents)), ','.join('%d' % (a - code_base) for a, _ in ents) or '0'))
     L.append('static const u32 ENT_FN[%d]={%s};' % (max(1, len(ents)), ','.join(str(idx[n]) for _, n in ents) or '0'))
     L.append('static u64 ENT_ADDR[%d]; static GuestFn ENT_PTR[%d];' % (max(1, len(ents)), max(1, len(ents))))
     mi = []
@@ -159,7 +160,7 @@ def gen_module(prog, mods, npdm, outdir, title, chunk_instrs, say):
     L.append('static void mod_init(const RtAPI* rt){ g_rt=rt; }')
     L.append('static SwrModule MOD;')
     L.append('SWR_EXPORT const SwrModule* swr_module(void){')
-    L.append(' for(u32 i=0;i<%d;i++){ ENT_ADDR[i]=0x%XULL+ENT_OFF[i]; ENT_PTR[i]=FNS[ENT_FN[i]]; }' % (len(ents), nxloader.CODE_BASE))
+    L.append(' for(u32 i=0;i<%d;i++){ ENT_ADDR[i]=0x%XULL+ENT_OFF[i]; ENT_PTR[i]=FNS[ENT_FN[i]]; }' % (len(ents), code_base))
     L.append(' swr_interp_entry=swr_interp;')
     L.append(' MOD.abi=SWR_MODULE_ABI; MOD.nmods=%d; MOD.mods=MODS; MOD.nentries=%d; MOD.entry_addr=ENT_ADDR; MOD.entry_fn=ENT_PTR; MOD.interp=swr_interp;' % (len(mods), len(ents)))
     L.append(' MOD.code_lo=0x%XULL; MOD.code_hi=0x%XULL; MOD.title="%s"; MOD.title_id=0x%XULL;' % (lo, hi, title.replace('"', ''), np_['title_id']))
@@ -236,13 +237,16 @@ def generation_environment():
     return {'generation_flags': flags} if flags else {}
 
 
-def generation_inputs(source, title, chunk, interp_only, hints, romfs=None):
+def generation_inputs(source, title, chunk, interp_only, hints, romfs=None, code_base=nxloader.CODE_BASE):
     if os.path.isfile(source) and source.lower().endswith('.nro'):
         game = {'nro': module_build.file_hash(source)}
     else:
         game = module_build.game_inputs(Path(nxloader.find_exefs(source)), Path(romfs) if romfs else None)
-    return {'contract': module_build.runtime_contract(), 'game': game, 'title': title,
-            'chunk': chunk, 'interp_only': interp_only, 'hints': hints} | generation_environment()
+    inputs = {'contract': module_build.runtime_contract(), 'game': game, 'title': title,
+              'chunk': chunk, 'interp_only': interp_only, 'hints': hints} | generation_environment()
+    if code_base != nxloader.CODE_BASE:   # only a moved base is recorded, so the PC builds' fingerprints stay as they were
+        inputs['code_base'] = code_base
+    return inputs
 
 
 def module_identity_file(build, inputs):
@@ -591,6 +595,8 @@ def main():
     ap.add_argument('-O', default=DEFAULT_OPT, help='optimization level (0-3)')
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--chunk', type=int, default=DEFAULT_CHUNK, help='instructions per C file')
+    ap.add_argument('--code-base', type=lambda s: int(s, 0), default=nxloader.CODE_BASE,
+                    help='guest address of the first module (the PS5 build places the code where the console has room)')
     ap.add_argument('--target', choices=['auto', 'win64', 'linux'], default='auto')
     ap.add_argument('--backend', choices=['auto', 'win32', 'x11', 'headless'], default='auto')
     ap.add_argument('--native', action='store_true', help='optimize for THIS processor (-march=native)')
@@ -605,6 +611,8 @@ def main():
     ap.add_argument('--no-copy-data', action='store_true', help='leave the installation data and INI untouched')
     ap.add_argument('-q', '--quiet', action='store_true')
     a = ap.parse_args()
+    if a.code_base & 0xFFF or a.code_base <= 0:
+        ap.error('--code-base must be a positive multiple of 4 KiB (the modules are mapped and addressed in pages)')
     say = (lambda m: None) if a.quiet else (lambda m: print(m, flush=True))
     target_win = a.target == 'win64' or (a.target == 'auto' and sys.platform.startswith('win'))
     backend = a.backend if a.backend != 'auto' else ('win32' if target_win else 'x11')
@@ -645,7 +653,7 @@ def main():
         return 0 if saved['inputs'] == inputs and module_build.verified_module(module, saved, inputs['contract']) else 1
     say('SwitchRecomp - use your own copy of the game. No games or keys included.')
     try:
-        mods, npdm, romfs = nxloader.load_program(a.input)
+        mods, npdm, romfs = nxloader.load_program(a.input, a.code_base)
     except (ValueError, OSError) as e:
         raise SystemExit('Cannot load the game: %s' % e)
     for m in mods:
@@ -666,7 +674,7 @@ def main():
     hints = read_hints(base + '.hints')
     if hints:
         say('Previous execution hints: %d' % len(hints))
-    inputs = generation_inputs(a.input, title, a.chunk, a.interp_only, hints, romfs)
+    inputs = generation_inputs(a.input, title, a.chunk, a.interp_only, hints, romfs, a.code_base)
     prog = codegen.Program(mods, hints)
     if a.interp_only:
         prog.funcs = {}; prog.extra_entries = set()

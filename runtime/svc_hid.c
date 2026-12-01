@@ -214,6 +214,18 @@ void hid_rumble_update(int player, u32 device_id, int enabled){
   host->refresh_at=now+500000000ull;
 }
 
+/* the guest's HD rumble as it is, both bands of each half (left, right): {low amp, low Hz, high amp, high Hz}, for a host
+   that plays the bands themselves (the PS5's DualSense actuators). Silence while rumble is off or not permitted, or the
+   player has no device; 1 when the values are live */
+int hid_rumble_bands(int player, float bands[2][4]){
+  if(player<0 || player>1) return 0;
+  pm_lock(&g_rumble_lock);
+  int live=g_rumble[player].device_id && (g_rumble_permitted || g_rumble_session);
+  for(int s=0;s<2;s++){ VibrationValue v= live? g_rumble[player].side[s] : vibration_off;
+    bands[s][0]=v.low_amp; bands[s][1]=v.low_hz; bands[s][2]=v.high_amp; bands[s][3]=v.high_hz; }
+  pm_unlock(&g_rumble_lock);
+  return live; }
+
 void hid_rumble_stop(void){
   for(int player=0;player<2;player++) hid_rumble_update(player,g_host_rumble[player].device_id,0);
 }
