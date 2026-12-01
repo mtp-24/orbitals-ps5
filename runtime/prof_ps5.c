@@ -27,9 +27,11 @@ typedef struct {
   u64 id; char name[32];
   u32 ticks, running, game, runtime, wait, other;
   Bucket fn[64];   /* this thread's hottest game functions (a small table: its top few matter) */
+  Bucket rt[256];  /* its runtime samples by 64-byte bucket (many small ones: prof_symbols.py sums them by function) */
 } ThreadCount;
 
 static ThreadCount g_tc[THREADS];
+void (*prof_tls_report)(FILE*, unsigned long long);   /* set by tls_count_ps5.c in a measurement build */
 /* the focus thread: a host thread of the runtime the profile follows on its own (the NVN translation thread registers itself:
    hle_nvn.c aq_main), with its runtime offsets apart */
 static void* g_focus; static ThreadCount g_ftc; static Bucket g_foff[OFFS], g_fwait[OFFS];   /* g_fwait: its waits by runtime caller */
@@ -85,7 +87,7 @@ static void note(ThreadCount* tc, u64 pc){
   u64 g=guest_of(pc);
   if(g){ tc->game++; count(g_fn,FUNCS,g); count(tc->fn,64,g); return; }
   u64 base=(u64)(uintptr_t)__ehdr_start;
-  if(pc>=base && pc<(u64)(uintptr_t)g_tc){ tc->runtime++; count(g_off,OFFS,((pc-base)&~63ull)+1); return; }
+  if(pc>=base && pc<(u64)(uintptr_t)g_tc){ tc->runtime++; count(g_off,OFFS,((pc-base)&~63ull)+1); count(tc->rt,256,((pc-base)&~63ull)+1); return; }
   const char* mod=module_of(pc);
   if(strstr(mod,"libkernel")){ tc->wait++; if(tc==&g_ftc) kfn_note(pc); return; }
   tc->other++;
@@ -93,12 +95,14 @@ static void note(ThreadCount* tc, u64 pc){
   if(i==g_nlib && g_nlib<MODS){ snprintf(g_lib[i].name,sizeof g_lib[i].name,"%s",mod); g_lib[i].n=0; g_nlib++; }
   if(i<g_nlib) g_lib[i].n++; }
 
-static void top(FILE* f, Bucket* t, u32 size, u64 total, int rows, const char* fmt){
+/* the rows with at least 1/cut of total (cut 200: 0.5 %) */
+static void top_cut(FILE* f, Bucket* t, u32 size, u64 total, int rows, u64 cut, const char* fmt){
   for(int r=0;r<rows;r++){
     int best=-1; u32 bn=0; for(u32 s=0;s<size;s++) if(t[s].key && !(t[s].n&0x80000000u) && t[s].n>bn){ bn=t[s].n; best=(int)s; }
-    if(best<0 || bn*200ull<total) break;
+    if(best<0 || bn*cut<total) break;
     fprintf(f,fmt,100.0*bn/(total? total : 1),(unsigned long long)t[best].key); t[best].n|=0x80000000u; }
   for(u32 s=0;s<size;s++) t[s].n&=0x7FFFFFFFu; }
+static void top(FILE* f, Bucket* t, u32 size, u64 total, int rows, const char* fmt){ top_cut(f,t,size,total,rows,200,fmt); }
 
 void plat_prof_add_focus_thread(void* unused){ (void)unused; if(!g_focus) g_focus=plat_thread_self(); }
 
@@ -121,10 +125,13 @@ static void write_window(u64 seconds){
     fprintf(f,"\nfocus thread's waits by runtime caller (return address + 1, %% of its samples):\n"); top(f,g_fwait,OFFS,pcs,30,"  %6.2f%%  +%llx\n"); }
   fprintf(f,"\ngame functions (guest address, %% of all pc samples):\n"); top(f,g_fn,FUNCS,g_samples,40,"  %6.2f%%  %llx\n");
   fprintf(f,"\nruntime (offset in the title + 1, 64-byte buckets, %% of all pc samples):\n"); top(f,g_off,OFFS,g_samples,40,"  %6.2f%%  +%llx\n");
+  { extern int g_frames; static int last; if(prof_tls_report) prof_tls_report(f,(unsigned long long)(g_frames-last)); last=g_frames; }
   fprintf(f,"\nother libraries:\n"); for(int i=0;i<g_nlib;i++) fprintf(f,"  %6.2f%%  %s\n",100.0*g_lib[i].n/(g_samples? g_samples : 1),g_lib[i].name);
   fprintf(f,"\nbusiest threads' game functions:\n");
   for(int i=0;i<THREADS;i++){ ThreadCount* t=&g_tc[i]; if(!t->ticks || t->running*2<t->ticks) continue;
-    fprintf(f,"  thread %llu %s:\n",(unsigned long long)t->id,t->name); top(f,t->fn,64,t->game+t->runtime+t->wait+t->other,8,"    %6.2f%%  %llx\n"); }
+    u64 pcs=t->game+t->runtime+t->wait+t->other;
+    fprintf(f,"  thread %llu %s:\n",(unsigned long long)t->id,t->name); top(f,t->fn,64,pcs,8,"    %6.2f%%  %llx\n");
+    fprintf(f,"   its runtime (offset + 1, %% of its samples):\n"); top_cut(f,t->rt,256,pcs,80,1000,"    %6.2f%%  +%llx\n"); }
   fclose(f); }
 
 static void* prof_thread(void* arg){
