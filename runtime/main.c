@@ -322,8 +322,16 @@ typedef struct { const char* key; const char* def; const char* help; } IniOpt;
 
 typedef struct { const char* title; const IniOpt* o; } IniSec;
 
+/* a default that differs on the console: TV output, the game's own 30 FPS with the translation on its own thread, and no frame
+   generation (its Lossless.dll is a PC program; the console's build has only lsfg_stub.c) */
+#ifdef __PS5__
+#define PS5_OR(ps5,pc) ps5
+#else
+#define PS5_OR(ps5,pc) pc
+#endif
+
 static const IniOpt INI_DISPLAY[]={
-  {"docked","0","1 = TV mode (1920x1080 / 1600x900 games), 0 = handheld mode (1280x720)"},
+  {"docked",PS5_OR("1","0"),"1 = TV mode (1920x1080 / 1600x900 games), 0 = handheld mode (1280x720)"},
   {"display_resolution","0","TV resolution: 0 = default, 1440 / 1620 / 1800 / 2160 = 16:9, 2560x1080 / 3440x1440 / 3840x1080 / 5120x1440 = experimental ultrawide"},
   {"fullscreen","1","1 = start in fullscreen (F11 or Alt+Enter toggles it in game)"},
   {"language","1","Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish,\n;   6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK),\n;   13 French (Canada), 14 Spanish (Latin America)"},
@@ -369,12 +377,12 @@ static const IniOpt INI_PERF[]={
   {"driver_exclusive","auto","auto = on for intel on windows (its driver crashes when compiling and drawing at the same time),\n;   1 = always, 0 = never"},
   {"shader_thread","1","1 = compile shaders on a separate thread (no freezes), 0 = on the GPU thread (short freezes;\n;   try it if the game crashes inside the video driver)"},
   {"low_priority_shader_compiler","1","1 = compile shaders at low priority (less stutter on weak CPUs)"},
-  {"ue_fps","0","Unreal Engine games (applies on restart): 0 = the game's own frame rate (reference; Orbitals runs at 30),\n;   60 = experimental: present every vblank, NVN translation on its own thread;\n;   30 = the game's own 30 FPS with the NVN translation on its own thread (Steam Deck profile). Unreal times its frames with the\n;   clock, so the speed of play stays the same; Orbitals reaches 60 in menus and cutscenes, about 40-46 in co-op"},
+  {"ue_fps",PS5_OR("30","0"),"Unreal Engine games (applies on restart): 0 = the game's own frame rate (reference; Orbitals runs at 30),\n;   60 = experimental: present every vblank, NVN translation on its own thread;\n;   30 = the game's own 30 FPS with the NVN translation on its own thread (Steam Deck profile). Unreal times its frames with the\n;   clock, so the speed of play stays the same; Orbitals reaches 60 in menus and cutscenes, about 40-46 in co-op"},
   {"ue_args","","Unreal Engine games: extra command line arguments added to UECommandLine.txt (applies on restart)"},
   {NULL,NULL,NULL}};
 
 static const IniOpt INI_FG[]={
-  {"lsfg","1","In-game frame generation (LSFG). Uses the Lossless.dll from YOUR Lossless Scaling\n;   (copy it into this folder or set lsfg_dll). Only generates frames when the game is below lsfg_target"},
+  {"lsfg",PS5_OR("0","1"),"In-game frame generation (LSFG). Uses the Lossless.dll from YOUR Lossless Scaling\n;   (copy it into this folder or set lsfg_dll). Only generates frames when the game is below lsfg_target"},
   {"lsfg_target","60","Target FPS for frame generation"},
   {"lsfg_multiplier","2","2 = x2, 3 = x3, 4 = x4"},
   {"lsfg_flow","0.5","Flow scale: 1 = best quality, 0.5 = faster (recommended on integrated GPUs)"},
@@ -432,7 +440,13 @@ volatile int g_ini_dirty;
 
 void ini_set(const char* k, const char* v){ ini_store(k,v); g_ini_dirty=1; }
 
-void ini_open(const char* path){ strncpy(g_ini_path,path,sizeof g_ini_path-1); ini_load(path); ini_write(); }
+/* the file's values, then each listed key the file does not have at its default: the defaults above are what a fresh
+   install runs with, not only what the rewritten file says */
+void ini_open(const char* path){
+  strncpy(g_ini_path,path,sizeof g_ini_path-1); ini_load(path);
+  for(int s=0;INI_SECS[s].title;s++) for(const IniOpt* o=INI_SECS[s].o;o->key;o++)
+    if(ini_get(o->key,NULL)==NULL) ini_apply(o->key,o->def);
+  ini_write(); }
 
 /* ini edited while running: reload and apply what we can live */
 void ini_poll(void){

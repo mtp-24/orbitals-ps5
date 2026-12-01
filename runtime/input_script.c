@@ -22,11 +22,11 @@ int input_script_ini(const char* k, const char* v){
    when it ends) and never goes back, so a press is never played twice */
 static u64 clock_ms(void){
   extern volatile int g_swr_stalling; extern volatile unsigned long long g_swr_stall_ns;   /* nvn_glue.c */
-  static u64 last;
+  static u64 last, stall_base;
   u64 now=plat_ns();
-  if(!g_start_ns) g_start_ns=now;
+  if(!g_start_ns){ g_start_ns=now; stall_base=g_swr_stall_ns; }   /* both from the same moment: waits before it are not this clock's */
   if(g_swr_stalling) return last;
-  u64 ms=(now-g_start_ns)/1000000ull, st=g_swr_stall_ns/1000000ull, c= ms>st? ms-st : 0;
+  u64 ms=(now-g_start_ns)/1000000ull, st=(g_swr_stall_ns-stall_base)/1000000ull, c= ms>st? ms-st : 0;
   if(c>last) last=c;
   return last;
 }

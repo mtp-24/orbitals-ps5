@@ -460,7 +460,7 @@ static void clock_snapshot(u8* p, u8 type, const u8* uctx, const u8* nctx){
   strcpy((char*)p+0xA8,"UTC"); p[0xCC]=1; p[0xCD]=type; }
 
 static int tz_disp(SvcObj* o, IpcCtx* c){
-  { static int init; if(!init){ init=1; g_tz_off=plat_tz_offset(); LOG("time: PC time zone UTC%+.1f\n",g_tz_off/3600.0); } }
+  { static int init; if(!init){ init=1; g_tz_off=plat_tz_offset(); LOG("time: time zone UTC%+.1f\n",g_tz_off/3600.0); } }
   switch(c->cmd){
     case 0: { char n[0x24]; memset(n,0,sizeof n); strcpy(n,"UTC"); outbytes(c,n,0x24); return 0; }
     case 1: return 0;
@@ -491,10 +491,16 @@ static void time_shm_update(void){
     for(int k=0;k<2;k++){ u8* e=q+8+k*0x20; i64 tp=0; memcpy(e,&off,8); memcpy(e+8,&tp,8); memcpy(e+16,g_clock_id,16); } }
   /* auto correction {u32 counter; bool[2]} at 0xC8 */
   memcpy(p+0xC8,&cnt,4); p[0xCC]=1; p[0xCD]=1;
-  /* ContinuousAdjustmentTimePoint (17.0+) {u32 counter; pad; 2 x {rtc_offset, diff_scale, shift+pad, lower{t,id},
-     upper{t,id}}} at 0xD0 */
+  /* ContinuousAdjustmentTimePoint {u32 counter; pad; 2 entries} at 0xD0: the steady clock's time point (now + a clamped
+     adjustment, all 0 here) and its clock id, which must be the system clock contexts' or the current time is an error
+     (the game then reads 0: saves dated 01/01/1970). 17.0+ entries are {rtc_offset, diff_scale, shift+pad, lower{t,id},
+     upper{t,id}} (0x48); the Switch 2 SDK's are {rtc_offset, diff_scale, shift, lower t, upper t, id} (0x38, Orbitals'
+     nn::time::detail::SharedMemoryClient::CalculateSystemClockCurrentTime) */
   memcpy(p+0xD0,&cnt,4);
-  for(int k=0;k<2;k++){ u8* e=p+0xD8+k*0x48; memset(e,0,0x48); memcpy(e+0x18+8,g_clock_id,16); memcpy(e+0x30+8,g_clock_id,16); }
+  if((g_title_id>>56)==0x04)
+    for(int k=0;k<2;k++){ u8* e=p+0xD8+k*0x38; memset(e,0,0x38); memcpy(e+0x28,g_clock_id,16); }
+  else
+    for(int k=0;k<2;k++){ u8* e=p+0xD8+k*0x48; memset(e,0,0x48); memcpy(e+0x18+8,g_clock_id,16); memcpy(e+0x30+8,g_clock_id,16); }
 }
 
 static int time_disp(SvcObj* o, IpcCtx* c){

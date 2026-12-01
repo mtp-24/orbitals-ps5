@@ -291,9 +291,13 @@ u64 plat_process_cpu_ns(void){
 
 i64 plat_unix_time(void){ return (i64)time(NULL); }
 
+/* the console's own time zone and daylight saving (libkernel): the SDK's libc has no zone data, its localtime is UTC. The local
+   time it gives leaves daylight saving out (seen on a console in summer time: 36000 s and dst 3600 for UTC+11) */
+int sceKernelConvertUtcToLocaltime(time_t utc, time_t* local, void* tz, int* dst_seconds);
 i64 plat_tz_offset(void){
-  time_t t=time(NULL); struct tm lt; localtime_r(&t,&lt);
-  return (i64)lt.tm_gmtoff;
+  time_t t=time(NULL), local=t; int tz[4]={0}, dst=0;
+  if(sceKernelConvertUtcToLocaltime(t,&local,tz,&dst)) return 0;
+  return (i64)(local-t)+dst;
 }
 
 /* ======================================================= virtual memory

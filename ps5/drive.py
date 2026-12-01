@@ -4,10 +4,10 @@ ps5upload engine's local API (it must be running on this computer, linked to the
 
   drive.py setup                 the console's Orbitals.ini and Orbitals.env get the step file and the screenshot trigger (once; restart after)
   drive.py coop [--measure S]    from the title screen to two-player gameplay (a save that continues into co-op): each press waits until
-                                 its screen shows (drive_screens.json), then S seconds of frame rate and GPU time from the log (default 60)
+                                 its screen shows (drive_screens.json), then S seconds of frame rate and GPU time from the log idle and S more with both players walking (default 60)
   drive.py step NAME P1 [P2]     one input step now (the script format of runtime/input_script.h; "" for none)
   drive.py shot NAME             a screenshot of the next frame, saved here and its path printed
-  drive.py measure [S]           frame rate and GPU time over S seconds, from the log
+  drive.py measure [S] [still]   frame rate and GPU time over S seconds, from the log, both players walking (still: idle)
   drive.py learn NAME PNG        remember PNG (a screenshot) as the screen NAME; `which PNG` names a screenshot's screen
 
 Start the title first (the title must have been started after `setup`). Screenshots land in build/ps5/drive/. --console picks the console
@@ -36,14 +36,13 @@ class Console:
             return json.loads(r.read() or b'null')
 
     def write(self, path, text):
-        """the whole file at once: written beside, then moved over it (the title reads these files while they are written)"""
-        tmp = path + '.tmp'
-        r = self.call('POST', '/api/ps5/fs/write-bytes', {'path': tmp, 'bytes_b64': base64.b64encode(text.encode()).decode()})
+        """the whole file at once (the engine's write-bytes is atomic: the title reads these files while they change)"""
+        try:
+            r = self.call('POST', '/api/ps5/fs/write-bytes', {'path': path, 'bytes_b64': base64.b64encode(text.encode()).decode()})
+        except urllib.error.HTTPError as e:
+            sys.exit(f'cannot write {path}: {e.read().decode(errors="replace")}')
         if not r.get('ok'):
-            sys.exit(f'cannot write {tmp}: {r}')
-        r = self.call('POST', '/api/ps5/fs/move', {'from': tmp, 'to': path, 'overwrite': True})
-        if not (r or {}).get('ok', True):
-            sys.exit(f'cannot move {tmp} to {path}: {r}')
+            sys.exit(f'cannot write {path}: {r}')
 
     def stat(self, path):
         try:
@@ -104,10 +103,12 @@ def shot(c, name, n=[0]):
         time.sleep(0.2)
     else:
         print(f'shot {name}: no frame presented in 30 s', flush=True)
+        c.delete(SHOT_REQ); c.delete(path)   # not left for a later frame (or the next start) to take
         return None
-    p = c.download(path, OUT)
-    c.delete(path)
-    return p
+    try:
+        return c.download(path, OUT)
+    finally:
+        c.delete(path)
 
 
 # ---------- Which screen is showing: a coarse colour grid of the screenshot against the grids learnt from known screens ----------
@@ -197,6 +198,7 @@ def wait_screen(c, want, timeout):
 
 
 REPLAY = re.compile(r'\[\s*([\d.]+)\] \[vk\] replay up to frame (\d+), per frame: ([\d.]+) draws')
+PACING = re.compile(r'\[\s*([\d.]+)\] \[nvn\] frame pacing up to frame \d+: [\d.]+ presents/s; present interval p50 ([\d.]+) / p95 ([\d.]+) / p99 ([\d.]+) / max ([\d.]+) ms')
 GPU = re.compile(r'\[\s*([\d.]+)\] \[vk\] GPU time up to frame \d+: ([\d.]+) ms per frame')
 
 
@@ -204,8 +206,17 @@ def samples(text):
     return [(float(t), int(f), float(d)) for t, f, d in REPLAY.findall(text)]
 
 
-def measure(c, seconds):
-    """frames per second from the replay lines written during the next `seconds` (log time), with the draws and GPU time of the same lines"""
+# Both players walking (the left stick round the four directions, 2 s each, the second player a quarter turn behind; the camera left
+# alone so the scene stays comparable with the idle one): an idle co-op scene is not what players see, and moving both is where they
+# felt the frame rate drop
+STICK_L = ['20000000000', '40000000000', '80000000000', '10000000000']   # left stick y+ (bit 41), x+ (42), y- (43), x- (40)
+def walk_script(seconds, phase):
+    return ','.join(f'{t * 2000}:{STICK_L[(t + phase) % 4]}/2000' for t in range(seconds // 2 + 1))
+
+
+def measure(c, seconds, move=True):
+    """frames per second from the replay lines written during the next `seconds` (log time), with the draws and GPU time of the same lines;
+    with move, both players walk and turn meanwhile"""
     t0 = time.time(); start = None
     while start is None and time.time() - t0 < 30:   # the newest line so far: only later ones count
         s = samples(c.log_tail(20000))
@@ -213,16 +224,24 @@ def measure(c, seconds):
         else: time.sleep(2)
     if start is None:
         print('measure: no replay lines in the log', flush=True); return
+    if move:
+        step(c, 'walk', walk_script(seconds, 0), walk_script(seconds, 1))
     time.sleep(seconds)
+    if move:
+        step(c, 'stand', '', '')
     text = c.log_tail(262144)
     s = [x for x in samples(text) if x[0] > start]
     gpu = [float(g) for t, g in GPU.findall(text) if float(t) > start]
+    pace = [tuple(map(float, x[1:])) for x in PACING.findall(text) if float(x[0]) > start]   # 300-frame windows
     if len(s) < 2 or s[-1][0] <= s[0][0]:
         print('measure: too few replay lines in the window', flush=True); return
     (ta, fa, _), (tb, fb, _) = s[0], s[-1]
     draws = sum(x[2] for x in s) / len(s)
     g = f'{sum(gpu) / len(gpu):.1f} ms a frame' if gpu else 'n/a'
-    print(f'measure: {(fb - fa) / (tb - ta):.1f} fps over {tb - ta:.0f} s, {draws:.0f} draws a frame, GPU {g}', flush=True)
+    p = (f', frame time p50 {sum(x[0] for x in pace) / len(pace):.0f} / p95 {max(x[1] for x in pace):.0f} / p99 {max(x[2] for x in pace):.0f} / '
+         f'worst {max(x[3] for x in pace):.0f} ms' if pace else '')
+    print(f'measure{" (both players moving)" if move else ""}: {(fb - fa) / (tb - ta):.1f} fps over {tb - ta:.0f} s, '
+          f'{draws:.0f} draws a frame, GPU {g}{p}', flush=True)
 
 
 def still_on(c, screen, seconds):
@@ -254,7 +273,11 @@ def skip_to_gameplay(c, timeout=420):
             final = p.with_name(f'{int(time.time())}-gameplay.png'); p.rename(final)
             print(f'screen gameplay: {final}', flush=True)
             return True
-        p.unlink(); n += 1
+        p.unlink()
+        if got:   # a screen of the route (character select still taking its presses, a load): no B, which would back out of it
+            print(f'  screen: {got}, waiting', flush=True)
+            continue
+        n += 1
         step(c, f'skip-{n}', '100:2/6000', '100:2/6000')
         time.sleep(6)
     print(f'screen gameplay: not reached in {timeout} s', flush=True)
@@ -265,6 +288,7 @@ def coop(c, seconds, start='title'):
     # Each press waits for its screen (drive_screens.json) and a moment more (a menu takes no input while it fades in), and is made again
     # while its screen stays: the game's own times vary (a sketch animation after the title, loads)
     names = [r[0] for r in ROUTE]
+    c.delete(SHOT_REQ)   # a request an earlier run left
     for screen, timeout, p1, p2 in ROUTE[names.index(start):]:
         if not wait_screen(c, screen, timeout):
             return False
@@ -277,7 +301,8 @@ def coop(c, seconds, start='title'):
     if not skip_to_gameplay(c):
         return False
     if seconds:
-        measure(c, seconds)
+        measure(c, seconds, move=False)
+        measure(c, seconds, move=True)
     return True
 
 
@@ -315,7 +340,7 @@ def main():
         if p: print('screen:', which(p, refs())[0] or '?')
     elif a.what == 'learn': learn(a.args[0], a.args[1])
     elif a.what == 'which': print(which(a.args[0], refs()))
-    elif a.what == 'measure': measure(c, int(a.args[0]) if a.args else 60)
+    elif a.what == 'measure': measure(c, int(a.args[0]) if a.args else 60, move='still' not in a.args)
 
 
 if __name__ == '__main__':
