@@ -36,7 +36,7 @@ RT = ROOT / "runtime"
 NVN = RT / "nvn"
 # the runtime's sources on the console: plat.c's place is plat_ps5.c; no GL, no SDL, no optional codecs yet
 RT_SOURCES = [("plat_ps5" if s == "plat" else s) for s in RUNTIME_SRC] + [
-    "gpu_nogl", "shader_proc", "backend_ps5", "input_script", "prof_ps5", "entry", "host1x", "edenvk_stub"]
+    "gpu_nogl", "shader_proc", "backend_ps5", "input_script", "prof_ps5", *(["tls_count_ps5"] if os.environ.get("SWR_TLS_COUNT") else []), "entry", "host1x", "edenvk_stub"]
 NVN_SKIP = {"vk_window.c", "vk_window_hwnd.c", "vk_window_x11.c"}   # the other systems' windows (host/vk_window_ps5.c)
 COMMON = ["-march=znver2", "-fPIC", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
           "-D__PS5__", "-D__PROSPERO__"]
@@ -180,7 +180,8 @@ def inventory(sdk: Path, objects: list[Path], env: dict[str, str]) -> Path | Non
     # Homebrew's lld at the SDK's LLVM major when there is one (prospero-lld, the title link's, falls back itself)
     lld22 = Path("/opt/homebrew/opt/lld@22/bin/ld.lld")
     lld = lld22 if lld22.is_file() else sdk / "bin/ld.lld"
-    result = subprocess.run([str(lld), "-r", f"@{rsp}", "-o", str(aggregate)], env=env, text=True,
+    wrap = ["--wrap=__emutls_get_address"] if os.environ.get("SWR_TLS_COUNT") else []   # measurement builds: runtime/tls_count_ps5.c
+    result = subprocess.run([str(lld), "-r", *wrap, f"@{rsp}", "-o", str(aggregate)], env=env, text=True,
                             capture_output=True, check=False)
     log.write_text(result.stdout + result.stderr)
     if result.returncode:

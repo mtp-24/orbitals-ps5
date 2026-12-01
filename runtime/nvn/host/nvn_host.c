@@ -4,6 +4,7 @@
 #include "dm.h"
 #include "hle_registry.h"
 #include "ctl_gfx.h"
+#include "swr_tls.h"
 #include <stdarg.h>
 
 /* runtime/nvn_hook.c: the part that sees rt.h */
@@ -23,7 +24,47 @@ uint64_t g_t0_ns;
 struct dm_flags g_flag;
 _Thread_local _Atomic int dm_host_work;
 dm_gfx_ctl_ops dm_gfx_ctl;
-__thread void **nvn_guard_cur;
+/* swr_tls.h: the threads' own blocks */
+#ifdef __PS5__
+#include <pthread_np.h>
+swr_tls *volatile swr_tls_table[SWR_TLS_SLOTS];
+volatile int swr_tls_off;
+static __thread swr_tls t_swr_tls_fallback;   /* swr_tls_off: the thread-local the table stands in for */
+static pthread_mutex_t g_swr_tls_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_key_t g_swr_tls_key; static pthread_once_t g_swr_tls_once = PTHREAD_ONCE_INIT;
+static swr_tls *g_swr_tls_free;   /* retired blocks (key 0), kept: a reader may still be comparing one's key */
+#define SWR_TLS_TOMB ((swr_tls *)(uintptr_t)1)
+static void swr_tls_retire(void *p) {   /* the thread exits: its TCB may be another thread's next */
+    swr_tls *e = p; pthread_mutex_lock(&g_swr_tls_mu);
+    for (uint32_t i = 0; i < SWR_TLS_SLOTS; i++) if (swr_tls_table[i] == e) { __atomic_store_n(&swr_tls_table[i], SWR_TLS_TOMB, __ATOMIC_RELEASE); break; }
+    __atomic_store_n(&e->key, (void *)0, __ATOMIC_RELEASE); e->guard = (void **)g_swr_tls_free; g_swr_tls_free = e;
+    pthread_mutex_unlock(&g_swr_tls_mu); }
+static void swr_tls_init(void) { pthread_key_create(&g_swr_tls_key, swr_tls_retire); }
+swr_tls *swr_tls_slow(void *key, int create) {
+    if (__atomic_load_n(&swr_tls_off, __ATOMIC_RELAXED) || !key) return &t_swr_tls_fallback;
+    unsigned tid = (unsigned)pthread_getthreadid_np();
+    uint32_t h = (uint32_t)((((uintptr_t)key >> 4) * 0x9E3779B97F4A7C15ull) >> 52);
+    swr_tls *e = NULL;
+    for (uint32_t i = 0; i < SWR_TLS_SLOTS; i++) { swr_tls *x = __atomic_load_n(&swr_tls_table[(h + i) & (SWR_TLS_SLOTS - 1)], __ATOMIC_ACQUIRE);
+        if (!x) break; if (x != SWR_TLS_TOMB && x->key == key) { e = x; break; } }
+    if (e) {   /* the periodic check: the TCB must still be this thread's */
+        if (e->tid != tid) { __atomic_store_n(&swr_tls_off, 1, __ATOMIC_RELEASE); LOG("[RED] swr_tls: %%fs:16 is not the thread's own: thread-locals from now on"); return &t_swr_tls_fallback; }
+        e->checks = 0; return e; }
+    if (!create) return NULL;
+    pthread_once(&g_swr_tls_once, swr_tls_init);
+    pthread_mutex_lock(&g_swr_tls_mu);
+    if (g_swr_tls_free) { e = g_swr_tls_free; g_swr_tls_free = (swr_tls *)(void *)e->guard; } else e = calloc(1, sizeof *e);
+    if (e) { e->tid = tid; e->guard = 0; e->checks = 0; __atomic_store_n(&e->key, key, __ATOMIC_RELEASE);
+        uint32_t i = 0; for (; i < SWR_TLS_SLOTS; i++) { swr_tls *x = swr_tls_table[(h + i) & (SWR_TLS_SLOTS - 1)];
+            if (!x || x == SWR_TLS_TOMB) { __atomic_store_n(&swr_tls_table[(h + i) & (SWR_TLS_SLOTS - 1)], e, __ATOMIC_RELEASE); break; } }
+        if (i == SWR_TLS_SLOTS) { __atomic_store_n(&swr_tls_off, 1, __ATOMIC_RELEASE); e = NULL; } }
+    pthread_mutex_unlock(&g_swr_tls_mu);
+    if (!e) return &t_swr_tls_fallback;
+    pthread_setspecific(g_swr_tls_key, e);   /* its destructor retires the block at the thread's exit */
+    return e; }
+#else
+swr_tls *swr_tls_get(void) { static __thread swr_tls t; return &t; }
+#endif
 
 void nxrt_logf(const char *fmt, ...) {
     char b[1600]; va_list a; va_start(a, fmt); int n = vsnprintf(b, sizeof b - 2, fmt, a); va_end(a);
@@ -110,7 +151,7 @@ static void segv_nvn(int sig, siginfo_t *si, void *ucv) {
 #endif
     int wr = (UC_ERR(uc) & 2) != 0;
     for (int i = 0; i < g_nhook; i++) if (g_hook[i](a, wr, ucv)) return;
-    void **b = nvn_guard_cur;
+    swr_tls *t = swr_tls_find(0); void **b = t ? t->guard : 0;   /* (no block made in the handler) */
     if (b) { UC_RESUME(uc, b[0], b[1], b[2]); return; }
     if (g_old_segv.sa_flags & SA_SIGINFO) { if (g_old_segv.sa_sigaction) g_old_segv.sa_sigaction(sig, si, ucv); return; }
     if (g_old_segv.sa_handler == SIG_DFL || g_old_segv.sa_handler == SIG_IGN) { signal(sig, SIG_DFL); return; }
@@ -125,7 +166,7 @@ static LONG WINAPI veh_nvn(EXCEPTION_POINTERS *e) {
     void *a = (void *)e->ExceptionRecord->ExceptionInformation[1];
     int wr = e->ExceptionRecord->ExceptionInformation[0] == 1;
     for (int i = 0; i < g_nhook; i++) if (g_hook[i](a, wr, e->ContextRecord)) return EXCEPTION_CONTINUE_EXECUTION;
-    void **b = nvn_guard_cur;
+    void **b = swr_tls_get()->guard;
     if (!b) return EXCEPTION_CONTINUE_SEARCH;
     if (plat_lazy_try(e) == EXCEPTION_CONTINUE_EXECUTION) return EXCEPTION_CONTINUE_EXECUTION;
     e->ContextRecord->Rbp = (DWORD64)b[0]; e->ContextRecord->Rip = (DWORD64)b[1]; e->ContextRecord->Rsp = (DWORD64)b[2];

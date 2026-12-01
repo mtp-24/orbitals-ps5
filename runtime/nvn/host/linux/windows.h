@@ -181,7 +181,8 @@ static inline HANDLE CreateThread(void* sec, SIZE_T stack, LPTHREAD_START_ROUTIN
   return (HANDLE)_beginthreadex(sec,(unsigned)stack,(swr_thread_fn)(void*)fn,arg,flags,(unsigned*)tid); }
 // cached per thread: a gettid system call each time cost the replay ~1 ms a frame on the Steam Deck (vks_upload_cb asks at every memory use)
 #ifdef __PS5__
-static inline DWORD GetCurrentThreadId(void){ static __thread DWORD t_tid; if (!t_tid) t_tid = (DWORD)pthread_getthreadid_np(); return t_tid; }
+#include "../swr_tls.h"
+static inline DWORD GetCurrentThreadId(void){ return (DWORD)swr_tls_get()->tid; }   /* the thread's block (swr_tls.h): a thread-local here was a libkernel call per use */
 /* a deadline already past: joins a thread that has ended, ETIMEDOUT for one still running (FreeBSD has no tryjoin) */
 static inline int swr_tryjoin_(pthread_t t){ struct timespec past={0,0}; return pthread_timedjoin_np(t,NULL,&past); }
 #else
