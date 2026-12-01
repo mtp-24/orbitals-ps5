@@ -9,6 +9,8 @@ ps5upload engine's local API (it must be running on this computer, linked to the
   drive.py shot NAME             a screenshot of the next frame, saved here and its path printed
   drive.py measure [S] [still]   frame rate and GPU time over S seconds, from the log, both players walking (still: idle)
   drive.py learn NAME PNG        remember PNG (a screenshot) as the screen NAME; `which PNG` names a screenshot's screen
+  drive.py hints                 the console's Orbitals.hints (the game code it had to interpret) added to build/ps5/gen/Orbitals.hints,
+                                 which build_title.py's generation lifts: run it after a play session, then build again
 
 Start the title first (the title must have been started after `setup`). Screenshots land in build/ps5/drive/. --console picks the console
 ($PS5_CONSOLE when not given); $PS5UPLOAD_PORT the engine's port (default 19113).
@@ -21,6 +23,7 @@ OUT = ROOT / 'build/ps5/drive'
 REFS = Path(__file__).resolve().parent / 'drive_screens.json'   # each screen's colour grid (drive.py learn)
 DIR = '/data/orbitals'
 STEP, SHOT_REQ, SHOTS, LOG = f'{DIR}/step.txt', f'{DIR}/shot.req', f'{DIR}/shots', f'{DIR}/Orbitals.log'
+HINTS = ROOT / 'build/ps5/gen/Orbitals.hints'   # switchrecomp.py reads <outdir>/<title>.hints (build_title.py: build/ps5/gen)
 A, B = '1', '2'                                          # Switch buttons (svc_hid.c order)
 LEFT, RIGHT = '10000000000', '40000000000'              # left stick x-, x+ (bits 40, 42)
 
@@ -325,10 +328,26 @@ def setup(c):
     print('set up: start the title again to use it')
 
 
+def hints(c):
+    """the console's list merged into the local one: the local order first, new addresses after (the file is a few hundred KB, read
+    in the engine's 256 KiB pages)"""
+    data = b''
+    while page := c.read(f'{DIR}/Orbitals.hints', len(data)):
+        data += page
+    if not data:
+        sys.exit('the console has no Orbitals.hints yet: play first')
+    have = HINTS.read_text().split() if HINTS.is_file() else []
+    seen = {int(h, 16) for h in have}
+    new = [h for h in data.decode().split() if int(h, 16) not in seen and not seen.add(int(h, 16))]
+    HINTS.parent.mkdir(parents=True, exist_ok=True)
+    HINTS.write_text(''.join(f'{h}\n' for h in have + new))
+    print(f'hints: {len(new)} new, {len(have) + len(new)} in {HINTS}' + ('' if not new else ': build again to lift them'))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--console', default=os.environ.get('PS5_CONSOLE'), help='the console\'s address (default $PS5_CONSOLE)')
-    ap.add_argument('what', choices=['setup', 'coop', 'step', 'shot', 'measure', 'learn', 'which'])
+    ap.add_argument('what', choices=['setup', 'coop', 'step', 'shot', 'measure', 'learn', 'which', 'hints'])
     ap.add_argument('args', nargs='*')
     ap.add_argument('--measure', type=int, default=60)
     ap.add_argument('--from', dest='start', default='title', help='the route\'s first screen (coop)')
@@ -344,6 +363,7 @@ def main():
         if p: print('screen:', which(p, refs())[0] or '?')
     elif a.what == 'learn': learn(a.args[0], a.args[1])
     elif a.what == 'which': print(which(a.args[0], refs()))
+    elif a.what == 'hints': hints(c)
     elif a.what == 'measure': measure(c, int(a.args[0]) if a.args else 60, move='still' not in a.args)
 
 
