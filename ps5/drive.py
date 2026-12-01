@@ -171,7 +171,11 @@ def learn(name, png):
 # both players joined differ in two buttons only: about 6 apart). Animated screens (the title's stars) sit near 16 from their grid
 MATCH, MARGIN = 25, 2.5
 def which(png, r):
-    g = grid(png)
+    try:
+        g = grid(png)
+    except (zlib.error, struct.error, ValueError, IndexError) as e:   # a download cut short: no screen, the next shot decides
+        print(f'  unreadable screenshot {png}: {e}', flush=True)
+        return None, []
     ds = sorted((dist(g, v), k) for k, v in r.items())
     if ds and ds[0][0] < MATCH and (len(ds) < 2 or ds[1][0] - ds[0][0] > MARGIN):
         return ds[0][1], ds

@@ -196,7 +196,19 @@ static inline HANDLE GetCurrentProcess(void){ return (HANDLE)0; }
 #define THREAD_PRIORITY_ABOVE_NORMAL 1
 #define THREAD_PRIORITY_HIGHEST 2
 #define THREAD_PRIORITY_TIME_CRITICAL 15
+#ifdef __PS5__
+/* The console's priorities run from 256 (highest) to 767 (lowest), a title's threads at about 700 (plat_ps5.c): the Win32 levels
+   the NVN layer asks for are mapped around it, so the translation, recorder and completion threads (above normal) are not
+   preempted by the game's dozen busy threads, and the background ones (below normal, lowest) give way to them */
+int pthread_setprio(pthread_t thread, int prio);
+static inline BOOL SetThreadPriority(HANDLE h, int p){
+  int prio= p>=15? 560 : p>=2? 600 : p==1? 640 : p==0? 700 : p==-1? 720 : 740;
+  pthread_t t= h? ((swr_wh*)h)->th : pthread_self();
+  if(h && ((swr_wh*)h)->kind!=1) return FALSE;
+  return pthread_setprio(t,prio)==0; }
+#else
 static inline BOOL SetThreadPriority(HANDLE h, int p){ (void)h; (void)p; return TRUE; }
+#endif
 static inline HRESULT SetThreadDescription(HANDLE h, const WCHAR* n){ (void)h; (void)n; return 0; }
 static inline HANDLE CreateEventW(void* sec, BOOL manual, BOOL init, const void* name){ (void)sec; (void)name;
   swr_wh* h=(swr_wh*)calloc(1,sizeof *h); h->kind=2; h->manual=manual; h->set=init; pthread_mutex_init(&h->m,NULL);
@@ -382,7 +394,15 @@ typedef struct { DWORD nLength; void* lpSecurityDescriptor; BOOL bInheritHandle;
 typedef uint64_t ULONG64; typedef uint8_t UCHAR; typedef UCHAR* PUCHAR; typedef wchar_t* PWSTR;
 #define MAX_PATH 260
 #define ERROR_PIPE_CONNECTED 535
+#ifdef __PS5__
+/* cycles, as on Windows (hle_nvn.c divides them by the TSC rate): the thread's CPU time at the time stamp counter's rate. Read as
+   nanoseconds, a translation thread fully on its CPU showed half its time as CPU */
+uint64_t sceKernelGetTscFrequency(void);
+static inline BOOL QueryThreadCycleTime(HANDLE h, ULONG64* c){ (void)h; struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
+  *c=(ULONG64)(((__uint128_t)((uint64_t)t.tv_sec*1000000000ull+t.tv_nsec)*sceKernelGetTscFrequency())/1000000000ull); return TRUE; }
+#else
 static inline BOOL QueryThreadCycleTime(HANDLE h, ULONG64* c){ (void)h; struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t); *c=(ULONG64)t.tv_sec*1000000000ull+t.tv_nsec; return TRUE; }
+#endif
 typedef struct { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; } SYSTEMTIME;
 static inline void GetLocalTime(SYSTEMTIME* s){ struct timespec t; clock_gettime(CLOCK_REALTIME,&t); struct tm m; time_t tt=t.tv_sec; localtime_r(&tt,&m);
   s->wYear=m.tm_year+1900; s->wMonth=m.tm_mon+1; s->wDayOfWeek=m.tm_wday; s->wDay=m.tm_mday; s->wHour=m.tm_hour; s->wMinute=m.tm_min; s->wSecond=m.tm_sec; s->wMilliseconds=t.tv_nsec/1000000; }
