@@ -291,13 +291,21 @@ u64 plat_process_cpu_ns(void){
 
 i64 plat_unix_time(void){ return (i64)time(NULL); }
 
-/* the console's own time zone and daylight saving (libkernel): the SDK's libc has no zone data, its localtime is UTC. The local
-   time it gives leaves daylight saving out (seen on a console in summer time: 36000 s and dst 3600 for UTC+11) */
-int sceKernelConvertUtcToLocaltime(time_t utc, time_t* local, void* tz, int* dst_seconds);
+/* The console's own time zone: its settings (SystemService params 4 and 5 on the PS5: the zone in minutes east of UTC, and
+   whether summer time is on), which its clock shows. Read on the old PS5 set to UTC+10 without summer time: 4=600, 5=0;
+   1-3 are the language and the date and time formats (the PS4's numbering, one lower from the zone on). libkernel's
+   sceKernelConvertUtcToLocaltime is the fallback, as local - utc (36000 there): its zone table ends in 1992 (its record's
+   last change, the third argument's i64 before u32 standard and summer seconds) and its dst output (3600) is not whether
+   summer time is on now */
+int sceSystemServiceParamGetInt(int id, int* value);
+int sceKernelConvertUtcToLocaltime(time_t utc, time_t* local, void* record, int* dst_seconds);
 i64 plat_tz_offset(void){
-  time_t t=time(NULL), local=t; int tz[4]={0}, dst=0;
-  if(sceKernelConvertUtcToLocaltime(t,&local,tz,&dst)) return 0;
-  return (i64)(local-t)+dst;
+  enum { PARAM_TIME_ZONE = 4, PARAM_SUMMERTIME = 5 };
+  int zone=0, summer=0;
+  if(!sceSystemServiceParamGetInt(PARAM_TIME_ZONE,&zone) && !sceSystemServiceParamGetInt(PARAM_SUMMERTIME,&summer) && zone>=-14*60 && zone<=14*60)
+    return (i64)(zone+(summer? 60 : 0))*60;
+  time_t t=time(NULL), local=t; struct { long long last_change; unsigned standard, summer; } rec={0}; int dst=0;
+  return sceKernelConvertUtcToLocaltime(t,&local,&rec,&dst)? 0 : (i64)(local-t);
 }
 
 /* ======================================================= virtual memory
