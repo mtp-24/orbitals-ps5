@@ -201,11 +201,13 @@ static inline HANDLE GetCurrentProcess(void){ return (HANDLE)0; }
 #define THREAD_PRIORITY_TIME_CRITICAL 15
 #ifdef __PS5__
 /* The console's priorities run from 256 (highest) to 767 (lowest), a title's threads at about 700 (plat_ps5.c): the Win32 levels
-   the NVN layer asks for are mapped around it, so the translation, recorder and completion threads (above normal) are not
-   preempted by the game's dozen busy threads, and the background ones (below normal, lowest) give way to them */
+   the NVN layer asks for are mapped above it, so the translation, recorder and completion threads (above normal) are not
+   preempted by the game's dozen busy threads. Nothing goes below it: the console's scheduler gives a thread under busy ones no
+   time at all, and the below-normal threads hold locks the translation thread takes (the pipeline prewarm's layout table,
+   the pipeline cache's while it is saved), so it would wait on them without bound */
 int pthread_setprio(pthread_t thread, int prio);
 static inline BOOL SetThreadPriority(HANDLE h, int p){
-  int prio= p>=15? 560 : p>=2? 600 : p==1? 640 : p==0? 700 : p==-1? 720 : 740;
+  int prio= p>=15? 560 : p>=2? 600 : p==1? 640 : 700;
   pthread_t t= h? ((swr_wh*)h)->th : pthread_self();
   if(h && ((swr_wh*)h)->kind!=1) return FALSE;
   return pthread_setprio(t,prio)==0; }

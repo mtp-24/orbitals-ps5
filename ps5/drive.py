@@ -331,14 +331,22 @@ def setup(c):
 def hints(c):
     """the console's list merged into the local one: the local order first, new addresses after (the file is a few hundred KB, read
     in the engine's 256 KiB pages)"""
-    data = b''
-    while page := c.read(f'{DIR}/Orbitals.hints', len(data)):
-        data += page
-    if not data:
+    st = c.stat(f'{DIR}/Orbitals.hints')
+    if not st or not st.get('size'):
         sys.exit('the console has no Orbitals.hints yet: play first')
+    data = b''
+    while len(data) < st['size']:
+        page = c.read(f'{DIR}/Orbitals.hints', len(data))
+        if not page:
+            sys.exit(f'Orbitals.hints: the read stopped at {len(data)} of {st["size"]} bytes: nothing merged')
+        data += page
+    # the title writes the file whole (save_hints): a read during that sees a cut last line, which is not an address
+    text = data.decode(errors='replace')
+    lines = text.split('\n') if text.endswith('\n') else text.split('\n')[:-1]
+    got = [h for h in (line.strip() for line in lines) if re.fullmatch(r'[0-9a-fA-F]{1,16}', h)]
     have = HINTS.read_text().split() if HINTS.is_file() else []
     seen = {int(h, 16) for h in have}
-    new = [h for h in data.decode().split() if int(h, 16) not in seen and not seen.add(int(h, 16))]
+    new = [h for h in got if int(h, 16) not in seen and not seen.add(int(h, 16))]
     HINTS.parent.mkdir(parents=True, exist_ok=True)
     HINTS.write_text(''.join(f'{h}\n' for h in have + new))
     print(f'hints: {len(new)} new, {len(have) + len(new)} in {HINTS}' + ('' if not new else ': build again to lift them'))

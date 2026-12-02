@@ -51,16 +51,29 @@
     mtx_unlock(&queue->sync_lock);
     return VK_SUCCESS;
  }
-@@ -162,7 +162,7 @@
+@@ -158,11 +158,17 @@
+       }
+       /* A signal still has to be submitted: sleep until one is, or a
+        * millisecond passes so running work is polled too. */
+-      struct timespec until;
        const uint64_t wake = MIN2(abs_timeout_ns, now + 1000000);
-       until.tv_sec = wake / 1000000000;
-       until.tv_nsec = wake % 1000000000;
+-      until.tv_sec = wake / 1000000000;
+-      until.tv_nsec = wake % 1000000000;
 -      cnd_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
++      /* The deadline on the kernel's monotonic clock, the one the wait runs on:
++       * os_time_get_nano() is the time stamp counter here, lined up with that
++       * clock once (ps5_mesa-os-time-tsc.patch), and a drift between the two
++       * would make this poll spin, or sleep past its millisecond. */
++      struct timespec until;
++      timespec_get(&until, TIME_MONOTONIC);
++      const uint64_t at = (uint64_t)until.tv_sec * 1000000000 + (uint64_t)until.tv_nsec + (wake - now);
++      until.tv_sec = at / 1000000000;
++      until.tv_nsec = at % 1000000000;
 +      u_cnd_monotonic_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
     }
  }
  
-@@ -208,7 +208,7 @@
+@@ -208,7 +214,7 @@
        sync->pending = true;
        sync->seq = seq;
     }
