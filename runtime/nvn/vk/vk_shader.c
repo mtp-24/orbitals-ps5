@@ -1009,6 +1009,27 @@ static VkDescriptorType desc_type(const char *d) {
 }
 static int ct_of(const char *t) { return !t ? VKS_CT_FLOAT : !strcmp(t, "uint") ? VKS_CT_UINT : !strcmp(t, "int") ? VKS_CT_INT : VKS_CT_FLOAT; }
 
+int vksh_template(vks_shader *s) {
+    if (s->tmpl_n) return s->tmpl_n > 0;
+    static int on = -1; if (on < 0) on = vkc_int("desc_template", 1);
+    VkDescriptorUpdateTemplateEntry *e = on && !s->push && s->nb > 0 ? malloc((size_t)s->nb * sizeof *e) : NULL;
+    int n = 0;
+    for (int i = 0; e && i < s->nb; i++) { const vks_bind *b = &s->b[i];
+        if (b->count != 1) continue;
+        switch (b->type) {   // the kinds write_set_ writes
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: break;
+        default: continue; }
+        e[n] = (VkDescriptorUpdateTemplateEntry){b->binding, 0, 1, b->type, (size_t)n * sizeof(vks_desc_slot), sizeof(vks_desc_slot)}; n++;
+    }
+    VkDescriptorUpdateTemplate t = VK_NULL_HANDLE;
+    if (n) { VkDescriptorUpdateTemplateCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, NULL, 0, (uint32_t)n, e,
+                                                        VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET, s->dsl, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0};
+             if (vkCreateDescriptorUpdateTemplate(g_vk.dev, &ci, NULL, &t) != VK_SUCCESS) t = VK_NULL_HANDLE; }
+    free(e);
+    AcquireSRWLockExclusive(&g_shl); s->tmpl = t; s->tmpl_n = t ? n : -1; ReleaseSRWLockExclusive(&g_shl);   // both at once for a variant copied meanwhile
+    return t != VK_NULL_HANDLE;
+}
 void vksh_free(vks_shader *s) {
     if (!s || s == &g_failed_mark) return;
     if (s->mod) vkDestroyShaderModule(g_vk.dev, s->mod, NULL);

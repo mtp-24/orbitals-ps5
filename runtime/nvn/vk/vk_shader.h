@@ -62,6 +62,11 @@ const vks_shader *vksh_by_key(const char *key);   // M6 phase B: the same by sha
 // The same from a module and its reflection (tests; the cache's entries come through here too). NULL with *why set when they cannot be used
 vks_shader *vksh_make(const char *key, const uint8_t *spv, size_t spv_size, const char *json, size_t json_size, const char **why);
 void vksh_free(vks_shader *s);
+// One descriptor of a set written through the shader's update template, in the order of its bindings that are not arrays
+typedef union { VkDescriptorImageInfo i; VkDescriptorBufferInfo b; VkBufferView v; } vks_desc_slot;
+// The shader's descriptor update template (vk_replay.c write_set_), made the first time; 0 when it has none (NXRT_VK_DESC_TEMPLATE=0, a push
+// set, no binding it covers). The replay thread's only; made under the shader lock, as the prewarm copies shaders into variants
+int vksh_template(vks_shader *s);
 VkShaderStageFlagBits vksh_vk_stage(int stage);
 VkShaderStageFlagBits vksh_stage_bit(const vks_shader *s);   // the stage as Vulkan knows it, task and mesh included
 void vksh_stats(uint64_t *loaded, uint64_t *failed);

@@ -1155,28 +1155,7 @@ static uint32_t ubo_handle_word(int st, int reg, uint16_t offset) {
 // the shader's binding order, through a template made once per shader from the same bindings write_set_ writes (one each; arrays and unknown kinds are
 // left out there and here), so the driver does not take apart a write struct per descriptor (2.4 ms a frame of RADV's vkUpdateDescriptorSets at co-op's
 // 6,400 sets; the other Orbitals recomp, pmocer-latibro, writes through templates by default). A set that ends up with another count than the
-// template (a binding write_set_ skipped) goes through vkUpdateDescriptorSets
-typedef union { VkDescriptorImageInfo i; VkDescriptorBufferInfo b; VkBufferView v; } desc_slot;
-static int tmpl_get(vks_shader *sh) {   // the shader's template, made the first time; 0 when it has none
-    if (sh->tmpl_n) return sh->tmpl_n > 0;
-    sh->tmpl_n = -1;
-    static int on = -1; if (on < 0) on = vkc_int("desc_template", 1);
-    if (!on || sh->push || !vkCreateDescriptorUpdateTemplate || !vkUpdateDescriptorSetWithTemplate || sh->nb > MAXB) return 0;
-    VkDescriptorUpdateTemplateEntry e[MAXB]; int n = 0;
-    for (int i = 0; i < sh->nb; i++) { const vks_bind *b = &sh->b[i];
-        if (b->count != 1) continue;
-        switch (b->type) {
-        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: break;
-        default: continue; }
-        e[n] = (VkDescriptorUpdateTemplateEntry){b->binding, 0, 1, b->type, (size_t)n * sizeof(desc_slot), sizeof(desc_slot)}; n++;
-    }
-    if (!n) return 0;
-    VkDescriptorUpdateTemplateCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, NULL, 0, (uint32_t)n, e,
-                                               VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET, sh->dsl, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_NULL_HANDLE, 0};
-    if (vkCreateDescriptorUpdateTemplate(g_vk.dev, &ci, NULL, &sh->tmpl) != VK_SUCCESS) return 0;
-    sh->tmpl_n = n; return 1;
-}
+// template (a binding write_set_ skipped) goes through vkUpdateDescriptorSets. The template is the shader's (vksh_template)
 static VkDescriptorSet write_set_(const vks_shader *sh, int st, int *swrites) {
     PH0(); VkDescriptorSet ds = sh->push ? PUSHED : dset_alloc(sh->dsl); PH1(PH_WS_ALLOC);
     if (!ds) return VK_NULL_HANDLE;
@@ -1330,8 +1309,8 @@ static VkDescriptorSet write_set_(const vks_shader *sh, int st, int *swrites) {
     }
     { PH0();
       if (sh->push) { if (nw) vkCmdPushDescriptorSetKHR(g_pcb, g_pbp, g_playout, (uint32_t)sh->set, (uint32_t)nw, w); }
-      else if (tmpl_get((vks_shader *)sh) && sh->tmpl_n == nw) {
-          desc_slot d[MAXB];
+      else if (vksh_template((vks_shader *)sh) && sh->tmpl_n == nw) {
+          vks_desc_slot d[MAXB];
           for (int k = 0; k < nw; k++) { if (w[k].pBufferInfo) d[k].b = *w[k].pBufferInfo; else if (w[k].pImageInfo) d[k].i = *w[k].pImageInfo; else d[k].v = *w[k].pTexelBufferView; }
           vkUpdateDescriptorSetWithTemplate(g_vk.dev, ds, sh->tmpl, d);
       }
