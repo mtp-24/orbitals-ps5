@@ -487,6 +487,38 @@ SWR_INLINE void v_fmla32(CPU* c, unsigned d, unsigned n, unsigned m, int q, int 
   c->v[d] = result;
 }
 
+/* FADD / FSUB / FMUL / FDIV (vector) as one host vector op: the lane-by-lane form with a NaN branch on each lane was ~119k lanes of the
+   game's code. IEEE gives every host the same result unless it is NaN, and the result is NaN whenever an operand is, so only a NaN in an
+   active lane needs ARM's rules (FNAN2_*), lane by lane. Two-lane forms (q=0) clear the upper half and do not operate on it (its bits
+   can be anything, and a denormal there would only cost a microcode assist). op: 0 add, 1 sub, 2 mul, 3 div (a64.py) */
+#define V_F3_LANE32(i) { f32 x=left.f[i], y=right.f[i]; result.f[i] = FNAN2_32(op==0? x+y : op==1? x-y : op==2? x*y : x/y, x, y); }
+#define V_F3_LANE64(i) { f64 x=left.df[i], y=right.df[i]; result.df[i] = FNAN2_64(op==0? x+y : op==1? x-y : op==2? x*y : x/y, x, y); }
+SWR_INLINE void v_f3_32(CPU* c, unsigned d, unsigned n, unsigned m, int q, int op){
+  V128 left = c->v[n], right = c->v[m], result = {{0}};
+#if defined(__SSE2__) && !defined(__TINYC__)
+  __m128 a, b, value;
+  memcpy(&a, &left, sizeof a); memcpy(&b, &right, sizeof b);
+  /* inactive lanes: 0 op 1 (never NaN, never a denormal), cleared after */
+  if(!q){ a = _mm_movelh_ps(a, _mm_setzero_ps()); b = _mm_movelh_ps(b, _mm_set1_ps(1.0f)); }
+  value = op==0? _mm_add_ps(a, b) : op==1? _mm_sub_ps(a, b) : op==2? _mm_mul_ps(a, b) : _mm_div_ps(a, b);
+  if(!q) value = _mm_movelh_ps(value, _mm_setzero_ps());
+  if(LIKELY(!_mm_movemask_ps(_mm_cmpunord_ps(value, value)))){ memcpy(&result, &value, sizeof result); c->v[d] = result; return; }
+#endif
+  V_F3_LANE32(0) V_F3_LANE32(1) if(q){ V_F3_LANE32(2) V_F3_LANE32(3) }
+  c->v[d] = result;
+}
+SWR_INLINE void v_f3_64(CPU* c, unsigned d, unsigned n, unsigned m, int op){   /* two lanes, Q=1 only (a64.py) */
+  V128 left = c->v[n], right = c->v[m], result;
+#if defined(__SSE2__) && !defined(__TINYC__)
+  __m128d a, b, value;
+  memcpy(&a, &left, sizeof a); memcpy(&b, &right, sizeof b);
+  value = op==0? _mm_add_pd(a, b) : op==1? _mm_sub_pd(a, b) : op==2? _mm_mul_pd(a, b) : _mm_div_pd(a, b);
+  if(LIKELY(!_mm_movemask_pd(_mm_cmpunord_pd(value, value)))){ memcpy(&result, &value, sizeof result); c->v[d] = result; return; }
+#endif
+  V_F3_LANE64(0) V_F3_LANE64(1)
+  c->v[d] = result;
+}
+
 SWR_INLINE void fcmp_(CPU* c, f64 a, f64 b){
   if(a<b){ c->n=1; c->z=0; c->cf=0; c->vf=0; } else if(a==b){ c->n=0; c->z=1; c->cf=1; c->vf=0; }
   else if(a>b){ c->n=0; c->z=0; c->cf=1; c->vf=0; } else { c->n=0; c->z=0; c->cf=1; c->vf=1; } }

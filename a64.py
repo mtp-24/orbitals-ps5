@@ -1378,6 +1378,9 @@ def fast_simd(g):
             elif U == 0 and op == 0x19: acc = '-' if hi else '+'
             if acc and not sz:
                 return 'v_fmla32(c,%d,%d,%d,%d,%d);' % (rd, rn, rm, Q, hi)
+            if fe is not None:   # FADD FSUB FMUL FDIV: one host vector op, ARM's NaN rules out of line (cpu.h v_f3_*)
+                f3 = {0x1A: 1 if hi else 0, 0x1B: 2, 0x1F: 3}[op]
+                return 'v_f3_64(c,%d,%d,%d,%d);' % (rd, rn, rm, f3) if sz else 'v_f3_32(c,%d,%d,%d,%d,%d);' % (rd, rn, rm, Q, f3)
             if fe is None and acc is None:
                 # FMAXNM FMINNM FMAX FMIN FRECPS FRSQRTS FABD FMULX: swr_simd's own lane function (cpu_helpers.c swr_fop2_*), its decode left out
                 sel = {(0, 0, 0x18): 6, (0, 1, 0x18): 7, (0, 0, 0x1E): 4, (0, 1, 0x1E): 5, (0, 0, 0x1F): 10, (0, 1, 0x1F): 11,
