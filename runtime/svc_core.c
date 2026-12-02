@@ -787,6 +787,8 @@ typedef struct SmxStream {
   KEvent* data_ev; KEvent* state_ev;
   u32 notify_mode, notify_frames;
   u64 consumed, underruns, stat_time; float peak; u32 bad;
+  u32 last_w, writes, written, ticks, fill_sum, fill_max;   /* the game's side between two reports: writes seen at the ticks, frames
+                                                            they held, ticks, frames waiting at a tick (sum, most) */
 } SmxStream;
 
 static SmxStream* g_smx; static PMutex g_smx_lk; static u64 g_smx_deadline;
@@ -813,6 +815,8 @@ static u32 smx_pull(SmxStream* s, float* mix, u32 frames, u32 oc){
   if(r>=s->cap || w>=s->cap){ if(s->bad++<4) LOG("ns2 audio: stream %u ring indices out of range r=%u w=%u cap=%u\n",s->id,r,w,s->cap); return 0; }
   u32 filled= w>=r? w-r : w+s->cap-r;
   u32 take= filled<frames? filled : frames;
+  if(w!=s->last_w){ s->writes++; s->written+= w>=s->last_w? w-s->last_w : w+s->cap-s->last_w; s->last_w=w; }
+  s->ticks++; s->fill_sum+=filled; if(filled>s->fill_max) s->fill_max=filled;
   const u8* base=GP(s->data);
   for(u32 i=0;i<take;i++){
     const u8* f=base+(u64)((r+i)%s->cap)*s->stride;
@@ -855,6 +859,10 @@ static void smx_tick(void){
         LOG("ns2 audio: stream %u fmt=%u ch=%u rate=%u r=%u w=%u cap=%u consumed=%llu underruns=%llu dropped=%u peak=%.5f gain=%.3f\n",
             s->id,s->format,s->channels,s->rate,r,w,s->cap,(unsigned long long)s->consumed,(unsigned long long)s->underruns,
             gr32(s->buf+4096),(double)s->peak,(double)s->gain);
+        LOG("ns2 audio: stream %u game side: %u writes over %u ticks, %u frames (%.0f a write), %.0f frames waiting at a tick (most %u); notify mode %u frames %u\n",
+            s->id,s->writes,s->ticks,s->written,s->writes? (double)s->written/s->writes : 0.0,s->ticks? (double)s->fill_sum/s->ticks : 0.0,s->fill_max,
+            s->notify_mode,s->notify_frames);
+        s->writes=s->written=s->ticks=s->fill_sum=s->fill_max=0;
         s->stat_time=now; s->peak=0; }
     }
     u64 end=g_smx_deadline+5000000ull;

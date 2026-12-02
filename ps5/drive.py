@@ -207,6 +207,9 @@ def wait_screen(c, want, timeout):
 REPLAY = re.compile(r'\[\s*([\d.]+)\] \[vk\] replay up to frame (\d+), per frame: ([\d.]+) draws')
 PACING = re.compile(r'\[\s*([\d.]+)\] \[nvn\] frame pacing up to frame \d+: [\d.]+ presents/s; present interval p50 ([\d.]+) / p95 ([\d.]+) / p99 ([\d.]+) / max ([\d.]+) ms')
 GPU = re.compile(r'\[\s*([\d.]+)\] \[vk\] GPU time up to frame \d+: ([\d.]+) ms per frame')
+# the game's audio stream, every 5 s of game time: the frames the output took from it against the rate (svc_core.c smx_tick). The output takes
+# at the stream's rate in game time, which runs with real time, so a stream short of that is a game whose audio (and the rest of it) fell behind
+AUDIO = re.compile(r'\[\s*([\d.]+)\] ns2 audio: stream (\d+) fmt=\d+ ch=\d+ rate=(\d+) .*?consumed=(\d+)')
 
 
 def samples(text):
@@ -245,10 +248,15 @@ def measure(c, seconds, move=True):
     (ta, fa, _), (tb, fb, _) = s[0], s[-1]
     draws = sum(x[2] for x in s) / len(s)
     g = f'{sum(gpu) / len(gpu):.1f} ms a frame' if gpu else 'n/a'
+    aud = {}   # stream -> [(t, rate, consumed)] in the window
+    for t, sid, rate, cons in AUDIO.findall(text):
+        if float(t) > start: aud.setdefault(sid, []).append((float(t), int(rate), int(cons)))
+    speeds = [(v[-1][2] - v[0][2]) / (v[-1][0] - v[0][0]) / v[0][1] for v in aud.values() if len(v) > 1 and v[-1][0] > v[0][0]]
+    sp = f', game speed {100 * max(speeds):.0f} %' if speeds else ''
     p = (f', frame time p50 {sum(x[0] for x in pace) / len(pace):.0f} / p95 {max(x[1] for x in pace):.0f} / p99 {max(x[2] for x in pace):.0f} / '
          f'worst {max(x[3] for x in pace):.0f} ms' if pace else '')
     print(f'measure{" (both players moving)" if move else ""}: {(fb - fa) / (tb - ta):.1f} fps over {tb - ta:.0f} s, '
-          f'{draws:.0f} draws a frame, GPU {g}{p}', flush=True)
+          f'{draws:.0f} draws a frame, GPU {g}{p}{sp}', flush=True)
 
 
 def still_on(c, screen, seconds):
