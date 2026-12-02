@@ -502,50 +502,53 @@ void plat_message(const char* text, int error, int wait){
    SIGPROF-based, same approach as the POSIX build. On PS5's FreeBSD the
    signal context gives the interrupted PC from uc_mcontext.mc_rip. */
 
-typedef struct { pthread_t t; u64 stack_top; } HostThread;   /* stack_top: its stack's end (0 unknown), bounding the frame walk */
-static volatile u64 g_samp_pc, g_samp_caller, g_samp_top;
-/* each request has a number the handler gives back with its answer: a late answer to a request that timed out (its post
-   left on the semaphore) is not taken for the next thread's */
-static volatile u64 g_samp_req, g_samp_ack; static pthread_t g_samp_target;   /* only the asked thread answers */
+typedef struct { pthread_t t; u64 stack_lo, stack_top; } HostThread;   /* its stack (0 0 unknown), bounding the frame walk */
+/* A request: the target and its stack, then its number, all published before the signal. The handler reads the number first,
+   so what it then reads is that request's (a later request's target or stack would show with that request's target, and the
+   check turns it away), and it answers in that number's slot: a late answer to a request that timed out (its post left on the
+   semaphore) is neither taken for the next thread's nor written over it */
+static volatile u64 g_samp_lo, g_samp_top, g_samp_req; static pthread_t g_samp_target;
+static struct { volatile u64 pc, caller, req; } g_samp_res[8];
 static sem_t g_samp_sem;
-extern char __ehdr_start[];   /* lld: the title's image; its code ends before its data (g_samp_pc) */
+extern char __ehdr_start[];   /* lld: the title's image; its code ends before its data (g_samp_res) */
 static int g_samp_init;
 static pthread_mutex_t g_samp_lk=PTHREAD_MUTEX_INITIALIZER;
 
 static void samp_handler(int s, siginfo_t* si, void* uc){
   (void)s; (void)si;
-  /* the stack top before the target: the requester stores the target, then the top, so a top of a later request comes with
-     its target and the check below turns this late signal away instead of walking this stack with another thread's bound */
-  u64 top=__atomic_load_n(&g_samp_top,__ATOMIC_ACQUIRE);
+  u64 r=__atomic_load_n(&g_samp_req,__ATOMIC_ACQUIRE);
+  u64 slo=__atomic_load_n(&g_samp_lo,__ATOMIC_ACQUIRE), top=__atomic_load_n(&g_samp_top,__ATOMIC_ACQUIRE);
   if(!pthread_equal(pthread_self(),__atomic_load_n(&g_samp_target,__ATOMIC_ACQUIRE))){ sem_post(&g_samp_sem); return; }   /* a late signal */
+  u64 pc=0, caller=0;
 #if defined(__x86_64__)
-  g_samp_pc=(u64)((ucontext_t*)uc)->uc_mcontext.mc_rip;
+  pc=(u64)((ucontext_t*)uc)->uc_mcontext.mc_rip;
   /* the profiler's caller: the runtime function a sample in a system library (a lock, a wait, a system call) came from, the
      first return address into the title on the frame-pointer chain (the runtime and the libraries linked into the title keep
-     rbp frames; a first stack word into the title named lifted functions whose pointers sat on the stack). Each frame must lie
-     above the last and inside the thread's stack (sp up to its top): system code keeps other values in rbp, and a read past
-     the top faulted in this handler */
-  { const ucontext_t* u=(const ucontext_t*)uc; u64 lo=(u64)(uintptr_t)__ehdr_start, hi=(u64)(uintptr_t)&g_samp_pc;
+     rbp frames; a first stack word into the title named lifted functions whose pointers sat on the stack). The interrupted
+     sp must be on the thread's own stack (not the signal stack of a fault handler it was in) and each frame above the last,
+     below the stack's top: system code keeps other values in rbp, and a read outside the stack faulted in this handler */
+  { const ucontext_t* u=(const ucontext_t*)uc; u64 lo=(u64)(uintptr_t)__ehdr_start, hi=(u64)(uintptr_t)g_samp_res;
     u64 sp=(u64)u->uc_mcontext.mc_rsp, fp=(u64)u->uc_mcontext.mc_rbp;
-    g_samp_caller=0;
-    for(int i=0;i<16 && fp>=sp && top>=16 && fp<=top-16 && !(fp&7);i++){
-      const u64* f=(const u64*)(uintptr_t)fp; u64 ret=f[1];
-      if(ret>=lo && ret<hi){ g_samp_caller=ret; break; }
-      if(f[0]<=fp) break;
-      fp=f[0]; } }
+    if(slo && top>=16 && sp>=slo && sp<top)
+      for(int i=0;i<16 && fp>=sp && fp<=top-16 && !(fp&7);i++){
+        const u64* f=(const u64*)(uintptr_t)fp; u64 ret=f[1];
+        if(ret>=lo && ret<hi){ caller=ret; break; }
+        if(f[0]<=fp) break;
+        fp=f[0]; } }
 #else
-  (void)uc; (void)top; g_samp_pc=0;
+  (void)uc; (void)slo; (void)top;
 #endif
-  __atomic_store_n(&g_samp_ack,__atomic_load_n(&g_samp_req,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);
+  g_samp_res[r&7].pc=pc; g_samp_res[r&7].caller=caller;
+  __atomic_store_n(&g_samp_res[r&7].req,r,__ATOMIC_RELEASE);
   sem_post(&g_samp_sem);
 }
 
 void* plat_thread_self(void){
   HostThread* h=malloc(sizeof *h); if(!h) return NULL;
-  h->t=pthread_self(); h->stack_top=0;
+  h->t=pthread_self(); h->stack_lo=h->stack_top=0;
   pthread_attr_t a; void* lo; size_t n;
   if(!pthread_attr_init(&a)){
-    if(!pthread_attr_get_np(h->t,&a) && !pthread_attr_getstack(&a,&lo,&n) && lo && n) h->stack_top=(u64)(uintptr_t)lo+n;
+    if(!pthread_attr_get_np(h->t,&a) && !pthread_attr_getstack(&a,&lo,&n) && lo && n){ h->stack_lo=(u64)(uintptr_t)lo; h->stack_top=h->stack_lo+n; }
     pthread_attr_destroy(&a); }
   return h;
 }
@@ -564,16 +567,17 @@ int plat_thread_pc_caller(void* hv, u64* pc, u64* caller){
     sigaction(SIGPROF,&sa,NULL);
     g_samp_init=1;
   }
-  g_samp_pc=0; int ok=0;
+  int ok=0;
   __atomic_store_n(&g_samp_target,h->t,__ATOMIC_RELEASE);
-  __atomic_store_n(&g_samp_top,h->stack_top,__ATOMIC_RELEASE);   /* after the target (samp_handler) */
+  __atomic_store_n(&g_samp_lo,h->stack_lo,__ATOMIC_RELEASE);
+  __atomic_store_n(&g_samp_top,h->stack_top,__ATOMIC_RELEASE);
   u64 req=__atomic_add_fetch(&g_samp_req,1,__ATOMIC_ACQ_REL);
   if(!pthread_kill(h->t,SIGPROF)){
     struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts);
     ts.tv_nsec+=50000000;
     if(ts.tv_nsec>=1000000000){ ts.tv_sec++; ts.tv_nsec-=1000000000; }
     while(!sem_timedwait(&g_samp_sem,&ts))   /* posts of earlier, timed-out requests are drained */
-      if(__atomic_load_n(&g_samp_ack,__ATOMIC_ACQUIRE)==req){ *pc=g_samp_pc; *caller=g_samp_caller; ok= g_samp_pc!=0; break; }
+      if(__atomic_load_n(&g_samp_res[req&7].req,__ATOMIC_ACQUIRE)==req){ *pc=g_samp_res[req&7].pc; *caller=g_samp_res[req&7].caller; ok= *pc!=0; break; }
   }
   pthread_mutex_unlock(&g_samp_lk);
   return ok;
