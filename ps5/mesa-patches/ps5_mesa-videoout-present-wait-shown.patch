@@ -1,0 +1,85 @@
+--- a/src/vulkan/wsi/wsi_common_videoout.c
++++ b/src/vulkan/wsi/wsi_common_videoout.c
+@@ -245,6 +245,7 @@
+    struct wsi_videoout_swapchain *chain;
+    uint32_t buffer;
+    VkFence fence;
++   uint64_t present_id;
+ };
+ 
+ /* VideoOut, its framebuffers and what each holds, under lock. */
+@@ -311,6 +312,13 @@
+    bool retired;
+    /* Presents queued and not yet flipped. */
+    uint32_t in_flight;
++   /* VK_KHR_present_wait: the flip argument each present id was flipped with,
++    * the latest 16 of them, under the output's lock. */
++   struct {
++      uint64_t id;
++      int64_t argument;
++   } flipped[16];
++   uint32_t flipped_next;
+    struct wsi_image images[];
+ };
+ 
+@@ -549,6 +557,11 @@
+       if (result == 0) {
+          out->flip_argument = argument;
+          out->buffer[present.buffer].argument = argument;
++         if (present.present_id) {
++            chain->flipped[chain->flipped_next % ARRAY_SIZE(chain->flipped)].id = present.present_id;
++            chain->flipped[chain->flipped_next % ARRAY_SIZE(chain->flipped)].argument = argument;
++            chain->flipped_next++;
++         }
+       } else {
+          fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
+                  (unsigned)result);
+@@ -1090,6 +1103,7 @@
+       .chain = chain,
+       .buffer = buffer,
+       .fence = chain->base.fences[image_index],
++      .present_id = present_id,
+    };
+    out->queue_count++;
+    out->buffer[buffer].pending = true;
+@@ -1099,10 +1113,39 @@
+    return VK_SUCCESS;
+ }
+ 
++/* VK_KHR_present_wait: until the present with present_id, or a later one, is
++ * on screen, as VideoOut's flip status says: the latest flip shown. The common
++ * semaphore said only that its frame was done, before the flip's wait for its
++ * vblank, so a title timing its sound by it (the pictures of a movie) put the
++ * sound ahead by as long as a finished frame waited for its flip. */
+ static VkResult
+ videoout_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain, uint64_t present_id, uint64_t timeout)
+ {
+-   return wsi_swapchain_wait_for_present_semaphore(wsi_chain, present_id, timeout);
++   struct wsi_videoout_swapchain *chain = (struct wsi_videoout_swapchain *)wsi_chain;
++   struct wsi_videoout_output *out = &videoout_output;
++   const uint64_t deadline = timeout == UINT64_MAX ? UINT64_MAX : os_time_get_nano() + timeout;
++   for (;;) {
++      mtx_lock(&out->lock);
++      if (chain->retired) {
++         mtx_unlock(&out->lock);
++         return VK_ERROR_OUT_OF_DATE_KHR;
++      }
++      int64_t argument = 0;
++      for (uint32_t i = 0; i < ARRAY_SIZE(chain->flipped) && i < chain->flipped_next; i++) {
++         const uint32_t k = (chain->flipped_next - 1 - i) % ARRAY_SIZE(chain->flipped);
++         if (chain->flipped[k].id >= present_id)
++            argument = chain->flipped[k].argument;
++         else
++            break;
++      }
++      const bool shown = argument != 0 && videoout_shown_argument_locked() >= argument;
++      mtx_unlock(&out->lock);
++      if (shown)
++         return VK_SUCCESS;
++      if (timeout == 0 || os_time_get_nano() >= deadline)
++         return VK_TIMEOUT;
++      os_time_sleep(500);
++   }
+ }
+ 
+ static VkResult
