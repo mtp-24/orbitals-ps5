@@ -176,9 +176,9 @@ MATCH, MARGIN = 25, 2.5
 def which(png, r):
     try:
         g = grid(png)
-    except (zlib.error, struct.error, ValueError, IndexError) as e:   # a download cut short: no screen, the next shot decides
+    except (zlib.error, struct.error, ValueError, IndexError) as e:   # a download cut short: ds None, not "no known screen"
         print(f'  unreadable screenshot {png}: {e}', flush=True)
-        return None, []
+        return None, None
     ds = sorted((dist(g, v), k) for k, v in r.items())
     if ds and ds[0][0] < MATCH and (len(ds) < 2 or ds[1][0] - ds[0][0] > MARGIN):
         return ds[0][1], ds
@@ -193,7 +193,7 @@ def wait_screen(c, want, timeout):
             continue
         got, ds = which(p, r)
         if got != seen:
-            print(f'  screen: {got or "?"} ({", ".join(f"{k} {d:.0f}" for d, k in ds[:2])})', flush=True); seen = got
+            print(f'  screen: {got or "?"} ({", ".join(f"{k} {d:.0f}" for d, k in (ds or [])[:2])})', flush=True); seen = got
         if got == want:
             final = p.with_name(f'{int(time.time())}-{want}.png'); p.rename(final)
             print(f'screen {want}: {final}', flush=True)
@@ -252,13 +252,16 @@ def measure(c, seconds, move=True):
 
 
 def still_on(c, screen, seconds):
-    """1 when the screen is still `screen` after `seconds` (the press was not taken)"""
+    """1 when the screen is still `screen` after `seconds` (the press was not taken); an unreadable shot is taken again"""
     time.sleep(seconds)
-    p = shot(c, screen)
-    if not p:
-        return False
-    got, _ = which(p, refs()); p.unlink()
-    return got == screen
+    for _ in range(3):
+        p = shot(c, screen)
+        if not p:
+            return False
+        got, ds = which(p, refs()); p.unlink()
+        if ds is not None:
+            return got == screen
+    return False
 
 
 ROUTE = [('title', 180, f'200:{A}', ''), ('menu', 60, f'200:{A}', ''), ('join', 30, f'200:{A}', f'1200:{A}'),
@@ -276,6 +279,8 @@ def skip_to_gameplay(c, timeout=420):
         if not p:
             continue
         got, ds = which(p, r)
+        if ds is None:   # unreadable: the next shot decides (B on a route screen would back out of it)
+            p.unlink(); continue
         if got == 'gameplay':
             final = p.with_name(f'{int(time.time())}-gameplay.png'); p.rename(final)
             print(f'screen gameplay: {final}', flush=True)

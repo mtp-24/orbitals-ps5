@@ -30,12 +30,13 @@ dm_gfx_ctl_ops dm_gfx_ctl;
 swr_tls *volatile swr_tls_table[SWR_TLS_SLOTS];
 volatile int swr_tls_off;
 static __thread swr_tls t_swr_tls_fallback;   /* swr_tls_off: the thread-local the table stands in for */
+static __thread int t_swr_tls_exiting;          /* its block retired: a later key destructor on the thread takes the thread-local, not a new block */
 static pthread_mutex_t g_swr_tls_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t g_swr_tls_key; static pthread_once_t g_swr_tls_once = PTHREAD_ONCE_INIT;
 static swr_tls *g_swr_tls_free;   /* retired blocks (key 0), kept: a reader may still be comparing one's key */
 #define SWR_TLS_TOMB ((swr_tls *)(uintptr_t)1)
 static void swr_tls_retire(void *p) {   /* the thread exits: its TCB may be another thread's next */
-    swr_tls *e = p; pthread_mutex_lock(&g_swr_tls_mu);
+    swr_tls *e = p; t_swr_tls_exiting = 1; pthread_mutex_lock(&g_swr_tls_mu);
     for (uint32_t i = 0; i < SWR_TLS_SLOTS; i++) if (swr_tls_table[i] == e) { __atomic_store_n(&swr_tls_table[i], SWR_TLS_TOMB, __ATOMIC_RELEASE); break; }
     __atomic_store_n(&e->key, (void *)0, __ATOMIC_RELEASE); e->guard = (void **)g_swr_tls_free; g_swr_tls_free = e;
     pthread_mutex_unlock(&g_swr_tls_mu); }
@@ -54,15 +55,15 @@ swr_tls *swr_tls_slow(void *key, int create) {
     if (!create) {   /* the SEGV handler: the guard is in the table block (a guarded read begun while the table was on) or the thread-local */
         swr_tls *e = key ? swr_tls_lookup(key) : NULL;
         return e && e->guard ? e : &t_swr_tls_fallback; }
-    if (__atomic_load_n(&swr_tls_off, __ATOMIC_RELAXED) || !key) return swr_tls_fallback();
+    if (__atomic_load_n(&swr_tls_off, __ATOMIC_RELAXED) || !key || t_swr_tls_exiting) return swr_tls_fallback();
     if (key != (void *)pthread_self()) { swr_tls_give_up(); return swr_tls_fallback(); }   /* at every block's making and every 4096th lookup */
     unsigned tid = (unsigned)pthread_getthreadid_np();
     uint32_t h = (uint32_t)((((uintptr_t)key >> 4) * 0x9E3779B97F4A7C15ull) >> 52);
     swr_tls *e = swr_tls_lookup(key);
-    if (e) {   /* this thread's pthread: another id means a thread that ended without its key destructor left it, and the block is this thread's now */
-        if (e->tid != tid) { e->tid = tid; e->guard = 0; }
-        e->checks = 0; return e; }
     pthread_once(&g_swr_tls_once, swr_tls_init);
+    if (e) {   /* this thread's pthread: another id means a thread that ended without its key destructor left it, and the block is this thread's now */
+        if (e->tid != tid) { e->tid = tid; e->guard = 0; pthread_setspecific(g_swr_tls_key, e); }   /* retired at this thread's exit */
+        e->checks = 0; return e; }
     pthread_mutex_lock(&g_swr_tls_mu);
     if (g_swr_tls_free) { e = g_swr_tls_free; g_swr_tls_free = (swr_tls *)(void *)e->guard; } else e = calloc(1, sizeof *e);
     if (e) { e->tid = tid; e->guard = 0; e->checks = 0; __atomic_store_n(&e->key, key, __ATOMIC_RELEASE);

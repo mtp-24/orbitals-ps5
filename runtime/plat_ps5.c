@@ -514,6 +514,9 @@ static pthread_mutex_t g_samp_lk=PTHREAD_MUTEX_INITIALIZER;
 
 static void samp_handler(int s, siginfo_t* si, void* uc){
   (void)s; (void)si;
+  /* the stack top before the target: the requester stores the target, then the top, so a top of a later request comes with
+     its target and the check below turns this late signal away instead of walking this stack with another thread's bound */
+  u64 top=__atomic_load_n(&g_samp_top,__ATOMIC_ACQUIRE);
   if(!pthread_equal(pthread_self(),__atomic_load_n(&g_samp_target,__ATOMIC_ACQUIRE))){ sem_post(&g_samp_sem); return; }   /* a late signal */
 #if defined(__x86_64__)
   g_samp_pc=(u64)((ucontext_t*)uc)->uc_mcontext.mc_rip;
@@ -523,7 +526,7 @@ static void samp_handler(int s, siginfo_t* si, void* uc){
      above the last and inside the thread's stack (sp up to its top): system code keeps other values in rbp, and a read past
      the top faulted in this handler */
   { const ucontext_t* u=(const ucontext_t*)uc; u64 lo=(u64)(uintptr_t)__ehdr_start, hi=(u64)(uintptr_t)&g_samp_pc;
-    u64 sp=(u64)u->uc_mcontext.mc_rsp, fp=(u64)u->uc_mcontext.mc_rbp, top=g_samp_top;
+    u64 sp=(u64)u->uc_mcontext.mc_rsp, fp=(u64)u->uc_mcontext.mc_rbp;
     g_samp_caller=0;
     for(int i=0;i<16 && fp>=sp && top>=16 && fp<=top-16 && !(fp&7);i++){
       const u64* f=(const u64*)(uintptr_t)fp; u64 ret=f[1];
@@ -531,7 +534,7 @@ static void samp_handler(int s, siginfo_t* si, void* uc){
       if(f[0]<=fp) break;
       fp=f[0]; } }
 #else
-  (void)uc; g_samp_pc=0;
+  (void)uc; (void)top; g_samp_pc=0;
 #endif
   __atomic_store_n(&g_samp_ack,__atomic_load_n(&g_samp_req,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);
   sem_post(&g_samp_sem);
@@ -561,8 +564,9 @@ int plat_thread_pc_caller(void* hv, u64* pc, u64* caller){
     sigaction(SIGPROF,&sa,NULL);
     g_samp_init=1;
   }
-  g_samp_pc=0; int ok=0; g_samp_top=h->stack_top;
+  g_samp_pc=0; int ok=0;
   __atomic_store_n(&g_samp_target,h->t,__ATOMIC_RELEASE);
+  __atomic_store_n(&g_samp_top,h->stack_top,__ATOMIC_RELEASE);   /* after the target (samp_handler) */
   u64 req=__atomic_add_fetch(&g_samp_req,1,__ATOMIC_ACQ_REL);
   if(!pthread_kill(h->t,SIGPROF)){
     struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts);
