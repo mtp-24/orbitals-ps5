@@ -7,6 +7,8 @@
 #include "vk_wb_core.h"   // the ring, plans and post room, with no Vulkan in them (tests/test_wb_core.c)
 #include "wb_diff_comp.h"   // shaders/wb_diff.comp (tools/build_nvn.py)
 #include "nvn_dirty.h"   // gfx/: the dirty-page tracker the recording layer shares (nxnative's, ported by track A)
+#include "plat.h"        // plat_sleep_ns (lz_wait_copy)
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,6 +80,14 @@ static int g_lz_mode = -1;
 void nvn_dirty_unprotect_hook(void (*fn)(uintptr_t a, size_t len));
 int nvn_dirty_page_protected_span(const void *span, const void *addr);
 static inline uint32_t lz_hash(uint64_t key) { return (uint32_t)((key >> 12) * 0x9E3779B1u) & (LZ_N - 1); }
+// Waits while another thread copies entry e's page (LZ_COPYING). Signal-handler rules (atomics and plat_sleep_ns, a nanosleep loop on the console): a short spin,
+// then 20 us sleeps, since the copier can be a game thread below the waiter (the console's translation and completion threads run above the game's, and a
+// spin or a yield there leaves a lower thread queued on the same CPU no time)
+static void lz_wait_copy(lz_t *e) {   // errno kept: the fault handler interrupts code that may be about to read it
+    int saved = errno;
+    for (unsigned n = 0; atomic_load(&e->st) == LZ_COPYING; n++) if (n >= 256) plat_sleep_ns(20000);
+    errno = saved;
+}
 // Copies entry e's page into its shadow if it is still listed (LZ_LAZY -> LZ_COPYING -> LZ_DONE); waits while another thread is copying it
 static void lz_settle(lz_t *e, uint64_t key) {
     for (;;) {
@@ -88,6 +98,7 @@ static void lz_settle(lz_t *e, uint64_t key) {
             atomic_store(&e->st, LZ_DONE); atomic_fetch_add(&s_lz_copied, 1); return;
         }
         if (st != LZ_COPYING) return;   // done, or freed
+        lz_wait_copy(e);
     }
 }
 static void lz_hook(uintptr_t a, size_t len) {   // signal-handler rules: atomics and memcpy only
@@ -121,7 +132,7 @@ static int lz_take(pool_t_ *p, uint64_t pg, uint32_t *dst) {
     if (nvn_dirty_page_protected_span(p->span, (const void *)key)) { atomic_fetch_add(&s_lz_lazy, 1); return 1; }
     // not protected (or not any more): the caller copies it now (guarded), unless a write is copying / has copied it already
     uint32_t st = LZ_LAZY; int r = 0;
-    if (!atomic_compare_exchange_strong(&e->st, &st, LZ_FREE)) { while (atomic_load(&e->st) == LZ_COPYING) {} r = 2; }
+    if (!atomic_compare_exchange_strong(&e->st, &st, LZ_FREE)) { lz_wait_copy(e); r = 2; }
     atomic_fetch_add(&s_lz_eager, 1);
     free(e->check); e->check = NULL;
     atomic_store(&e->st, LZ_FREE); atomic_store(&e->key, LZ_KEY_DEAD);
@@ -141,7 +152,7 @@ static void lz_drop(pool_t_ *p, uint64_t pg) {
                 atomic_fetch_add(&s_lz_bad, 1);
                 static int said; if (said++ < 10) VKRED("shadow_lazy check: page %#llx changed without passing the dirty tracker", (unsigned long long)key);
             }
-        } else { while (atomic_load(&e->st) == LZ_COPYING) {} atomic_store(&e->st, LZ_FREE); }
+        } else { lz_wait_copy(e); atomic_store(&e->st, LZ_FREE); }
         free(e->check); e->check = NULL;
         atomic_store(&e->key, LZ_KEY_DEAD);
     }
@@ -150,7 +161,7 @@ static void lz_forget_pool(const pool_t_ *p) {   // before its shadows are freed
     for (int i = 0; i < LZ_N; i++) { lz_t *e = &g_lz[i];
         if (e->owner != p || atomic_load(&e->key) <= LZ_KEY_DEAD) continue;
         uint32_t st = LZ_LAZY;
-        if (!atomic_compare_exchange_strong(&e->st, &st, LZ_FREE)) { while (atomic_load(&e->st) == LZ_COPYING) {} atomic_store(&e->st, LZ_FREE); }
+        if (!atomic_compare_exchange_strong(&e->st, &st, LZ_FREE)) { lz_wait_copy(e); atomic_store(&e->st, LZ_FREE); }
         free(e->check); e->check = NULL; e->owner = NULL; atomic_store(&e->key, LZ_KEY_DEAD); }
 }
 void vkm_lz_counts(uint64_t *lazy, uint64_t *copied, uint64_t *eager, uint64_t *full, uint64_t *dropped, uint64_t *bad) {

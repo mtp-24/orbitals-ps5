@@ -19,6 +19,7 @@
 #include <deque>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -137,7 +138,8 @@ static unsigned g_helpers;
 static void bc7_init() {   // std::call_once throws system_error here (static libstdc++ on mingw, threads started by the runtime)
     int e = 0;
     if (g_bc7_init.compare_exchange_strong(e, 1)) { bc7enc_compress_block_init(); unsigned n = std::thread::hardware_concurrency(); g_helpers = n >= 16 ? 3 : n >= 8 ? 1 : 0; g_bc7_init = 2; }
-    else while (g_bc7_init.load() != 2) std::this_thread::yield();
+    else for (unsigned n = 0; g_bc7_init.load() != 2; n++) {   // a few yields, then sleeps: the initialiser can be a texture worker below this thread
+        if (n < 64) std::this_thread::yield(); else std::this_thread::sleep_for(std::chrono::microseconds(20)); }
 }
 // on the calling thread only: the sparse tile workers are threads already
 extern "C" int vka_encode_bc7_st(const uint8_t *rgba, uint32_t w, uint32_t h, int quality, uint8_t *bc7) {

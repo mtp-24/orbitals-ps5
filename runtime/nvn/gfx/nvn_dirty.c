@@ -8,6 +8,7 @@
 #include "dm.h"
 #include <stdatomic.h>
 #include <time.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #define PROT_READ 1
@@ -72,7 +73,7 @@ static int busy_wait(range_t *r, uintptr_t p) {
         if ((now - t0) * g_tb.numer / g_tb.denom > (uint64_t)BUSY_WAIT_MS * 1000000ull) {
             if (!atomic_exchange(&g_busy_red, 1)) LOG("[RED] dirty-page tracking: page %p stuck 'busy' for over %d ms (the thread changing its protection has not finished), no longer waiting", (void *)(r->base + (p << g_shift)), BUSY_WAIT_MS);
             return 0; }
-        if (n < (8u << 10)) sched_yield(); else { struct timespec ts = {0, 20000}; nanosleep(&ts, NULL); }
+        if (n < (8u << 10)) sched_yield(); else { int saved = errno; struct timespec ts = {0, 20000}; nanosleep(&ts, NULL); errno = saved; }   // errno kept (a signal handler)
     }
     return 1;
 }
