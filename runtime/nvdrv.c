@@ -86,7 +86,9 @@ static NvEvent nvev[64];
    game never wakes up */
 static volatile u32 g_nvev_lk;
 
-static void nvev_lock(void){ while(__atomic_exchange_n(&g_nvev_lk,1,__ATOMIC_ACQUIRE)){ while(__atomic_load_n(&g_nvev_lk,__ATOMIC_RELAXED)) ; } }
+/* the wait backs off to sleeps: the holder can be a game thread below the GPU thread that waits (the console applies thread priorities,
+   and a spinning or yielding thread there leaves a lower one queued on its CPU no time) */
+static void nvev_lock(void){ u32 bo=0; while(__atomic_exchange_n(&g_nvev_lk,1,__ATOMIC_ACQUIRE)){ while(__atomic_load_n(&g_nvev_lk,__ATOMIC_RELAXED)) plat_backoff(&bo); } }
 
 static void nvev_unlock(void){ __atomic_store_n(&g_nvev_lk,0,__ATOMIC_RELEASE); }
 

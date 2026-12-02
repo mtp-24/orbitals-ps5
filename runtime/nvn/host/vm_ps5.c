@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stdatomic.h>
 #include <sched.h>
+#include <time.h>
 #include <ps5platform/shm.h>
 #include <ps5platform/kernel.h>
 
@@ -95,7 +96,9 @@ enum { PIECES = 32 };
 static int gpu_pieces(uintptr_t x, uintptr_t hi, Piece* out, int wait){
   for(int tries=0;wait || tries<8;tries++){
     unsigned s=atomic_load_explicit(&g_gseq,memory_order_acquire);
-    if(s&1){ if(wait) sched_yield(); continue; }
+    if(s&1){   /* a few yields, then 20 us sleeps: the writer can be below this thread, and a yield on the console gives way only to its own priority or higher */
+      if(wait){ if(tries<64) sched_yield(); else { struct timespec ts={0,20000}; nanosleep(&ts,NULL); } }
+      continue; }
     unsigned n=atomic_load_explicit(&g_ngpu,memory_order_relaxed), i=gpu_first(x,n); int k=0;
     for(;i<n && k<PIECES;i++){ uintptr_t l=atomic_load_explicit(&g_glo[i],memory_order_relaxed); if(l>=hi) break;
                                out[k++]=(Piece){l,atomic_load_explicit(&g_ghi[i],memory_order_relaxed)}; }
