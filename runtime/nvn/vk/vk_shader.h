@@ -47,6 +47,7 @@ typedef struct vks_shader {
     uint8_t dual, alpha, fs_flags;                          // a fragment variant: output 1 is Location 0 Index 1; the alpha test reads its push constants; what made it
     uint32_t vin_mask; uint8_t vin_ct[32];                  // a vertex input variant: what made it (the pipeline manifest names variants by these)
     uint8_t ds_reuse;                                       // vk_replay.c set_reusable: 0 not looked at yet, 1 its set may serve the next draw, 2 never
+    VkDescriptorUpdateTemplate tmpl; int tmpl_n;            // vk_replay.c write_set_: its set written through a template (tmpl_n descriptors), tmpl_n -1: none
     uint8_t tbuf_rd_nofmt;                                  // how many texel buffer bindings it reads without a declared format (vksh_typed_variant)
     uint64_t typed_key;                                     // a typed variant: the formats that made it (0 for the others)
 } vks_shader;

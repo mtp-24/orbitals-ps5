@@ -1013,6 +1013,7 @@ void vksh_free(vks_shader *s) {
     if (!s || s == &g_failed_mark) return;
     if (s->mod) vkDestroyShaderModule(g_vk.dev, s->mod, NULL);
     for (int i = 0; i < s->nvar; i++) if (s->var[i].s != s) vksh_free(s->var[i].s);   // a variant that could not be made is the shader itself
+    if (s->tmpl && (!s->base || s->tmpl != s->base->tmpl)) vkDestroyDescriptorUpdateTemplate(g_vk.dev, s->tmpl, NULL);   // a variant copied before its base made one has its own
     if (s->dsl && !s->base) vkDestroyDescriptorSetLayout(g_vk.dev, s->dsl, NULL);
     if (!s->base) free(s->b);
     free(s->words); free(s);
