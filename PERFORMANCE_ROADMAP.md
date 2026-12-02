@@ -122,6 +122,11 @@ are backed up in `build/orbitals-debug/codex-lowcpu-rollback`.
    went from 24.9 to 27.3 ms a frame: the key needs each bindless handle word read from guest memory every draw (`ubk_read_u32`
    3.5 -> 5.1 %), the missed sets read them again to write, and `radv_UpdateDescriptorSets` only fell from 5.5 to 4.8 %. A cache
    would need its inputs cheaper than resolving the bindings (handle words versioned, not read), or it costs more than it saves.
+   Where the PS5's translation time goes at that view (`NXRT_VK_PHASES=1`, 28 ms with the timer): draws 25 ms, of them descriptor
+   sets 15 ms (textures and samplers 5.7, uniform buffers 3.9, `vkUpdateDescriptorSets` 2.4, storage buffers 1.3, allocation 0.5),
+   memory lookups 5.8 ms inside those. The texture memo is not the cost: 25,000 hits and 210 misses a frame, 0.3 of them for a
+   registration. Deferred driver recording (`NXRT_VK_DEFER=1`) gains nothing there (24.8 vs 24.9 ms). Draws per submission: of the 8
+   a frame, two carry nearly all (about 1,800 and 2,530): translating those two on two threads is the parallel path (see below).
 2. **Laptop — memory sync (`vkm_use` / `pool_sync`, ~28 %).** 53k uses a frame, 12-16k on the slow path, mostly ranges that
    are new every frame (ring-buffer uniforms); a bigger lookup table was measured useless. Candidate: resolve a ring
    buffer's pool window once per submission instead of per use.
