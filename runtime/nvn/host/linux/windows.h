@@ -59,13 +59,14 @@ typedef struct { LONG left, top, right, bottom; } RECT;
 
 /* locks and condition variables */
 #ifdef __PS5__
-/* The console: an SRW lock is one 32-bit word (bit 31 a writer, the low bits the readers) and a condition variable a sequence
+/* The console: an SRW lock is one 32-bit word (bit 31 a writer, bit 30 a writer waiting, the low bits the readers) and a condition variable a sequence
    word. The uncontended path is one compare-and-swap inline; a contended one spins a little, then sleeps on the word with the
    kernel's wait-on-value (_umtx_op, FreeBSD's futex), so no libkernel call is made unless a thread really waits. The pthread
    mutex they were before made every shared acquire exclusive and every acquire a call into libkernel: the NVN translation
-   thread takes the pool table's lock several times a draw. The waiter count makes a release wake only when someone sleeps. */
+   thread takes the pool table's lock several times a draw. The waiter count makes a release wake only when someone sleeps. A
+   waiting writer holds new readers back (as Windows' SRW locks do): overlapping shared holds could otherwise keep it waiting for good. */
 int _umtx_op(void* obj, int op, unsigned long val, void* uaddr, void* uaddr2);
-enum { SWR_UMTX_WAIT_UINT_PRIVATE = 15, SWR_UMTX_WAKE_PRIVATE = 16, SWR_SRW_W = (int)0x80000000u };
+enum { SWR_UMTX_WAIT_UINT_PRIVATE = 15, SWR_UMTX_WAKE_PRIVATE = 16, SWR_SRW_W = (int)0x80000000u, SWR_SRW_WW = 0x40000000 };
 typedef struct { uint32_t s, waiters; } SRWLOCK; typedef SRWLOCK* PSRWLOCK;
 #define SRWLOCK_INIT {0,0}
 static inline void swr_umtx_wait(uint32_t* w, uint32_t v, const struct timespec* rel){
@@ -74,29 +75,30 @@ static inline void swr_umtx_wake(uint32_t* w, int n){ _umtx_op(w,SWR_UMTX_WAKE_P
 static inline void InitializeSRWLock(SRWLOCK* l){ __atomic_store_n(&l->s,0,__ATOMIC_RELEASE); __atomic_store_n(&l->waiters,0,__ATOMIC_RELEASE); }
 /* the slow path of both acquires: spin, then sleep while the word holds what made the acquire fail */
 static inline void swr_srw_wait(SRWLOCK* l, int shared){
+  const uint32_t busy= shared? (uint32_t)SWR_SRW_W|SWR_SRW_WW : ~(uint32_t)SWR_SRW_WW;   /* what makes the acquire wait */
   for(int spin=0;;spin++){
     uint32_t s=__atomic_load_n(&l->s,__ATOMIC_RELAXED);
-    if(shared? !(s&(uint32_t)SWR_SRW_W) : !s){
+    if(!(s&busy)){   /* a writer takes the lock with the waiting bit cleared: another waiting writer sets it again */
       if(__atomic_compare_exchange_n(&l->s,&s,shared? s+1 : (uint32_t)SWR_SRW_W,1,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) return;
       continue; }
     if(spin<64){ __builtin_ia32_pause(); continue; }
     __atomic_add_fetch(&l->waiters,1,__ATOMIC_SEQ_CST);
-    s=__atomic_load_n(&l->s,__ATOMIC_SEQ_CST);
-    if(shared? (s&(uint32_t)SWR_SRW_W) : s) swr_umtx_wait(&l->s,s,NULL);
+    s= shared? __atomic_load_n(&l->s,__ATOMIC_SEQ_CST) : __atomic_or_fetch(&l->s,(uint32_t)SWR_SRW_WW,__ATOMIC_SEQ_CST);
+    if(s&busy) swr_umtx_wait(&l->s,s,NULL);
     __atomic_sub_fetch(&l->waiters,1,__ATOMIC_SEQ_CST);
     spin=0; } }
 static inline void AcquireSRWLockExclusive(SRWLOCK* l){
   uint32_t z=0; if(!__atomic_compare_exchange_n(&l->s,&z,(uint32_t)SWR_SRW_W,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) swr_srw_wait(l,0); }
-static inline void ReleaseSRWLockExclusive(SRWLOCK* l){
+static inline void ReleaseSRWLockExclusive(SRWLOCK* l){   /* clears a writer's waiting bit too: woken, the waiting writers set it again */
   __atomic_store_n(&l->s,0,__ATOMIC_SEQ_CST);
   if(__atomic_load_n(&l->waiters,__ATOMIC_SEQ_CST)) swr_umtx_wake(&l->s,0x7fffffff); }
 static inline BOOL TryAcquireSRWLockExclusive(SRWLOCK* l){
   uint32_t z=0; return __atomic_compare_exchange_n(&l->s,&z,(uint32_t)SWR_SRW_W,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED); }
 static inline void AcquireSRWLockShared(SRWLOCK* l){
   uint32_t s=__atomic_load_n(&l->s,__ATOMIC_RELAXED);
-  if(s&(uint32_t)SWR_SRW_W || !__atomic_compare_exchange_n(&l->s,&s,s+1,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) swr_srw_wait(l,1); }
-static inline void ReleaseSRWLockShared(SRWLOCK* l){
-  if(__atomic_sub_fetch(&l->s,1,__ATOMIC_SEQ_CST)==0 && __atomic_load_n(&l->waiters,__ATOMIC_SEQ_CST)) swr_umtx_wake(&l->s,0x7fffffff); }
+  if(s&((uint32_t)SWR_SRW_W|SWR_SRW_WW) || !__atomic_compare_exchange_n(&l->s,&s,s+1,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) swr_srw_wait(l,1); }
+static inline void ReleaseSRWLockShared(SRWLOCK* l){   /* the last reader out wakes a writer waiting behind it */
+  if(!(__atomic_sub_fetch(&l->s,1,__ATOMIC_SEQ_CST)&~(uint32_t)SWR_SRW_WW) && __atomic_load_n(&l->waiters,__ATOMIC_SEQ_CST)) swr_umtx_wake(&l->s,0x7fffffff); }
 typedef struct { uint32_t seq; } CONDITION_VARIABLE;
 #define CONDITION_VARIABLE_INIT {0}
 #define CONDITION_VARIABLE_LOCKMODE_SHARED 0x1

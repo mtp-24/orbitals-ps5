@@ -3,8 +3,9 @@
    them a frame (the guarded reads' guard, GetCurrentThreadId's cache): a third of the translation thread's time. The block is
    found by the thread's own pthread (%fs:16, the TCB's thread word: it equals pthread_self() there, while %fs:0, the self word on
    FreeBSD, reads 0) in a table read without a lock; it is made on the
-   thread's first use and retired by a key destructor when the thread exits. Every 4096th lookup checks the key against the
-   kernel's thread id, and the table is given up (back to the thread-locals) if they ever disagree.
+   thread's first use and retired by a key destructor when the thread exits. Making a block and every 4096th lookup check the
+   key is pthread_self(), and give the table up (every thread back to its thread-local) if it ever is not; a block under the
+   thread's own key with another thread id (a thread that ended without its destructor) becomes this thread's.
    Elsewhere the block is a thread-local of its own. */
 #pragma once
 #include <stdint.h>
@@ -19,10 +20,10 @@ typedef struct swr_tls {
 #ifdef __PS5__
 enum { SWR_TLS_SLOTS = 4096 };
 extern swr_tls *volatile swr_tls_table[SWR_TLS_SLOTS];
-extern volatile int swr_tls_off;   /* 1: %fs:16 did not identify the thread, the thread-local path below is used */
+extern volatile int swr_tls_off;   /* 1: %fs:16 was not the thread's pthread: the thread-locals (nvn_host.c) are used */
 swr_tls *swr_tls_slow(void *key, int create);
 static inline void *swr_tls_key(void) { void *k; __asm__ volatile("mov %%fs:16, %0" : "=r"(k)); return k; }
-/* create 0: no block is made (a signal handler), 0 when the thread has none */
+/* create 0 (the SEGV handler): nothing made, locked or logged; the block holding the thread's guard */
 static inline swr_tls *swr_tls_find(int create) {
     void *k = swr_tls_key();
     if (!__atomic_load_n(&swr_tls_off, __ATOMIC_RELAXED) && k) {

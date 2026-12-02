@@ -15,6 +15,7 @@
 #include <sched.h>
 #include <errno.h>
 #include <pthread.h>
+#include <pthread_np.h>
 #include <setjmp.h>
 #include <semaphore.h>
 #include <ucontext.h>
@@ -501,8 +502,8 @@ void plat_message(const char* text, int error, int wait){
    SIGPROF-based, same approach as the POSIX build. On PS5's FreeBSD the
    signal context gives the interrupted PC from uc_mcontext.mc_rip. */
 
-typedef struct { pthread_t t; } HostThread;
-static volatile u64 g_samp_pc, g_samp_caller;
+typedef struct { pthread_t t; u64 stack_top; } HostThread;   /* stack_top: its stack's end (0 unknown), bounding the frame walk */
+static volatile u64 g_samp_pc, g_samp_caller, g_samp_top;
 /* each request has a number the handler gives back with its answer: a late answer to a request that timed out (its post
    left on the semaphore) is not taken for the next thread's */
 static volatile u64 g_samp_req, g_samp_ack; static pthread_t g_samp_target;   /* only the asked thread answers */
@@ -519,11 +520,12 @@ static void samp_handler(int s, siginfo_t* si, void* uc){
   /* the profiler's caller: the runtime function a sample in a system library (a lock, a wait, a system call) came from, the
      first return address into the title on the frame-pointer chain (the runtime and the libraries linked into the title keep
      rbp frames; a first stack word into the title named lifted functions whose pointers sat on the stack). Each frame must lie
-     above the last and within 1 MB of the interrupted stack pointer */
+     above the last and inside the thread's stack (sp up to its top): system code keeps other values in rbp, and a read past
+     the top faulted in this handler */
   { const ucontext_t* u=(const ucontext_t*)uc; u64 lo=(u64)(uintptr_t)__ehdr_start, hi=(u64)(uintptr_t)&g_samp_pc;
-    u64 sp=(u64)u->uc_mcontext.mc_rsp, fp=(u64)u->uc_mcontext.mc_rbp;
+    u64 sp=(u64)u->uc_mcontext.mc_rsp, fp=(u64)u->uc_mcontext.mc_rbp, top=g_samp_top;
     g_samp_caller=0;
-    for(int i=0;i<16 && fp>=sp && fp-sp<(1u<<20) && !(fp&7);i++){
+    for(int i=0;i<16 && fp>=sp && top>=16 && fp<=top-16 && !(fp&7);i++){
       const u64* f=(const u64*)(uintptr_t)fp; u64 ret=f[1];
       if(ret>=lo && ret<hi){ g_samp_caller=ret; break; }
       if(f[0]<=fp) break;
@@ -536,7 +538,13 @@ static void samp_handler(int s, siginfo_t* si, void* uc){
 }
 
 void* plat_thread_self(void){
-  HostThread* h=malloc(sizeof *h); if(h) h->t=pthread_self(); return h;
+  HostThread* h=malloc(sizeof *h); if(!h) return NULL;
+  h->t=pthread_self(); h->stack_top=0;
+  pthread_attr_t a; void* lo; size_t n;
+  if(!pthread_attr_init(&a)){
+    if(!pthread_attr_get_np(h->t,&a) && !pthread_attr_getstack(&a,&lo,&n) && lo && n) h->stack_top=(u64)(uintptr_t)lo+n;
+    pthread_attr_destroy(&a); }
+  return h;
 }
 
 void plat_thread_forget(void* h){ free(h); }
@@ -553,7 +561,7 @@ int plat_thread_pc_caller(void* hv, u64* pc, u64* caller){
     sigaction(SIGPROF,&sa,NULL);
     g_samp_init=1;
   }
-  g_samp_pc=0; int ok=0;
+  g_samp_pc=0; int ok=0; g_samp_top=h->stack_top;
   __atomic_store_n(&g_samp_target,h->t,__ATOMIC_RELEASE);
   u64 req=__atomic_add_fetch(&g_samp_req,1,__ATOMIC_ACQ_REL);
   if(!pthread_kill(h->t,SIGPROF)){

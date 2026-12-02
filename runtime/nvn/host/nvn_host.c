@@ -40,26 +40,37 @@ static void swr_tls_retire(void *p) {   /* the thread exits: its TCB may be anot
     __atomic_store_n(&e->key, (void *)0, __ATOMIC_RELEASE); e->guard = (void **)g_swr_tls_free; g_swr_tls_free = e;
     pthread_mutex_unlock(&g_swr_tls_mu); }
 static void swr_tls_init(void) { pthread_key_create(&g_swr_tls_key, swr_tls_retire); }
+static swr_tls *swr_tls_lookup(void *key) {   /* no lock, no allocation: the SEGV handler calls it too */
+    uint32_t h = (uint32_t)((((uintptr_t)key >> 4) * 0x9E3779B97F4A7C15ull) >> 52);
+    for (uint32_t i = 0; i < SWR_TLS_SLOTS; i++) { swr_tls *x = __atomic_load_n(&swr_tls_table[(h + i) & (SWR_TLS_SLOTS - 1)], __ATOMIC_ACQUIRE);
+        if (!x) break; if (x != SWR_TLS_TOMB && x->key == key) return x; }
+    return NULL; }
+static swr_tls *swr_tls_fallback(void) {   /* the thread-local block, with its thread id (GetCurrentThreadId reads it) */
+    if (!t_swr_tls_fallback.tid) t_swr_tls_fallback.tid = (unsigned)pthread_getthreadid_np();
+    return &t_swr_tls_fallback; }
+static void swr_tls_give_up(void) {   /* %fs:16 is not pthread_self(): the table's premise fails, every thread takes its thread-local */
+    if (!__atomic_exchange_n(&swr_tls_off, 1, __ATOMIC_ACQ_REL)) LOG("[RED] swr_tls: %%fs:16 is not the thread's pthread: thread-locals from now on"); }
 swr_tls *swr_tls_slow(void *key, int create) {
-    if (__atomic_load_n(&swr_tls_off, __ATOMIC_RELAXED) || !key) return &t_swr_tls_fallback;
+    if (!create) {   /* the SEGV handler: the guard is in the table block (a guarded read begun while the table was on) or the thread-local */
+        swr_tls *e = key ? swr_tls_lookup(key) : NULL;
+        return e && e->guard ? e : &t_swr_tls_fallback; }
+    if (__atomic_load_n(&swr_tls_off, __ATOMIC_RELAXED) || !key) return swr_tls_fallback();
+    if (key != (void *)pthread_self()) { swr_tls_give_up(); return swr_tls_fallback(); }   /* at every block's making and every 4096th lookup */
     unsigned tid = (unsigned)pthread_getthreadid_np();
     uint32_t h = (uint32_t)((((uintptr_t)key >> 4) * 0x9E3779B97F4A7C15ull) >> 52);
-    swr_tls *e = NULL;
-    for (uint32_t i = 0; i < SWR_TLS_SLOTS; i++) { swr_tls *x = __atomic_load_n(&swr_tls_table[(h + i) & (SWR_TLS_SLOTS - 1)], __ATOMIC_ACQUIRE);
-        if (!x) break; if (x != SWR_TLS_TOMB && x->key == key) { e = x; break; } }
-    if (e) {   /* the periodic check: the TCB must still be this thread's */
-        if (e->tid != tid) { __atomic_store_n(&swr_tls_off, 1, __ATOMIC_RELEASE); LOG("[RED] swr_tls: %%fs:16 is not the thread's own: thread-locals from now on"); return &t_swr_tls_fallback; }
+    swr_tls *e = swr_tls_lookup(key);
+    if (e) {   /* this thread's pthread: another id means a thread that ended without its key destructor left it, and the block is this thread's now */
+        if (e->tid != tid) { e->tid = tid; e->guard = 0; }
         e->checks = 0; return e; }
-    if (!create) return NULL;
     pthread_once(&g_swr_tls_once, swr_tls_init);
     pthread_mutex_lock(&g_swr_tls_mu);
     if (g_swr_tls_free) { e = g_swr_tls_free; g_swr_tls_free = (swr_tls *)(void *)e->guard; } else e = calloc(1, sizeof *e);
     if (e) { e->tid = tid; e->guard = 0; e->checks = 0; __atomic_store_n(&e->key, key, __ATOMIC_RELEASE);
         uint32_t i = 0; for (; i < SWR_TLS_SLOTS; i++) { swr_tls *x = swr_tls_table[(h + i) & (SWR_TLS_SLOTS - 1)];
             if (!x || x == SWR_TLS_TOMB) { __atomic_store_n(&swr_tls_table[(h + i) & (SWR_TLS_SLOTS - 1)], e, __ATOMIC_RELEASE); break; } }
-        if (i == SWR_TLS_SLOTS) { __atomic_store_n(&swr_tls_off, 1, __ATOMIC_RELEASE); e = NULL; } }
+        if (i == SWR_TLS_SLOTS) { e->key = 0; e->guard = (void **)g_swr_tls_free; g_swr_tls_free = e; e = NULL; } }   /* a full table: this thread takes its thread-local */
     pthread_mutex_unlock(&g_swr_tls_mu);
-    if (!e) return &t_swr_tls_fallback;
+    if (!e) return swr_tls_fallback();
     pthread_setspecific(g_swr_tls_key, e);   /* its destructor retires the block at the thread's exit */
     return e; }
 #else

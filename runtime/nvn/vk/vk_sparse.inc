@@ -291,7 +291,9 @@ static int sp_help(void) {
     return j != NULL;
 }
 static unsigned __stdcall sp_worker(void *arg) {
-    (void)arg; SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // normal, not below: the replay waits for the texture jobs these hold (vk_tex.c upload joins), and on the console a thread below
+    // the game's busy threads does not run while they do (no starvation boost), so the replay spun on a job it could not take
+    (void)arg; SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     for (;;) {
         AcquireSRWLockExclusive(&g_sj_lk);
         while (!g_sj_head) SleepConditionVariableSRW(&g_sj_cv, &g_sj_lk, INFINITE, 0);
