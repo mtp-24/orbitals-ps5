@@ -688,7 +688,32 @@ int vkm_use(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     if (!g_use_ph) return vkm_use_(addr, len, buf, off);
     uint64_t t0 = __builtin_ia32_rdtsc(); int r = vkm_use_(addr, len, buf, off); if (vks_owner() >= 0) s_use_cyc += __builtin_ia32_rdtsc() - t0; return r;
 }
+// Imported pools by range: an imported pool needs no copy either way, so any range inside one of its windows is answered by its buffer at an offset,
+// whatever the range's length. Each thread has its own small table (swr_tls.vkm_rc) of guest ranges [lo, hi) cut at the next pool's start (a later
+// pool that begins inside wins the lookup there) and valid while the pool generation is the same. Uniform blocks come from ring allocators and move
+// every frame, so the exact-range table below missed thousands of times a frame for ranges of pools already known (the other Orbitals recomp,
+// pmocer-latibro's vk_memory.c, keys its cache the same way). NXRT_VK_USE_RANGE=0: the exact-range path only
+typedef struct { uint64_t lo, hi, base; VkBuffer buf; uint32_t gen; } rc_t;
+enum { RC_N = 512 };
+static int g_rc_on = -1;
+static uint64_t s_rc_hit;
+static inline unsigned rc_slot(uint64_t a) { return (unsigned)((a >> 12) ^ (a >> 21)) & (RC_N - 1); }
 static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
+    if (g_rc_on < 0) g_rc_on = vkc_int("use_range", 1);
+    rc_t *rc = NULL;
+    if (g_rc_on) {
+        swr_tls *tl = swr_tls_get();
+        if (!tl->vkm_rc) tl->vkm_rc = calloc(RC_N, sizeof(rc_t));
+        rc = tl->vkm_rc;
+        uint64_t sp = len ? len : 1;
+        const rc_t *e = rc ? &rc[rc_slot(addr)] : NULL;
+        if (e && e->hi && addr >= e->lo && addr + sp > addr && addr + sp <= e->hi && e->gen == atomic_load_explicit(&g_pool_gen, memory_order_acquire)) {
+            s_use_calls++; s_use_hit++; s_rc_hit++;
+            if (buf) *buf = e->buf;
+            if (off) *off = addr - e->base;
+            return 1;
+        }
+    }
     if (g_use_fast < 0) {
         g_use_fast = vkc_int("use_fast", 1);
         int bits = vkc_int("seen_bits", 13); if (bits < 13) bits = 13; if (bits > 20) bits = 20;   // 16 measured: fewer slot misses (14.6k -> 8.2k a frame) but no faster (the table leaves the cache)
@@ -744,6 +769,11 @@ static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *of
     uint32_t ep = atomic_load(&g_sub_epoch); uint64_t gen = nvn_dirty_now();
     if (p->imported) {   // nothing to copy: remembered so the next use of the range skips the lookup
         g_seen[h] = (seen_t){.addr = addr, .len = len, .gen = gen, .ep = ep, .pgen = pgen, .buf = *buf, .off = *off, .pool = p};
+        if (rc && p->nwin == 1) {   // the whole window, up to the next pool's start (route_matches' rule)
+            uint64_t wlo = p->base + p->win_lo[0], whi = wlo + p->win_n[0], lo = p->lo > wlo ? p->lo : wlo, hi = p->hi < whi ? p->hi : whi;
+            if (route && route->pool == p && route->next_start < hi) hi = route->next_start;
+            if (route && route->pool == p && addr >= lo && addr < hi) rc[rc_slot(addr)] = (rc_t){lo, hi, wlo, p->buf[0], pgen};
+        }
         return 1;
     }
     if (g_seen_on && g_seen[h].addr == addr && g_seen[h].len == len && g_seen[h].pgen == pgen &&
