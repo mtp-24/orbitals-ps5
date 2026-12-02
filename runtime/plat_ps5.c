@@ -516,11 +516,18 @@ static void samp_handler(int s, siginfo_t* si, void* uc){
   if(!pthread_equal(pthread_self(),__atomic_load_n(&g_samp_target,__ATOMIC_ACQUIRE))){ sem_post(&g_samp_sem); return; }   /* a late signal */
 #if defined(__x86_64__)
   g_samp_pc=(u64)((ucontext_t*)uc)->uc_mcontext.mc_rip;
-  /* the profiler's caller: the first word of the interrupted stack that points into the title's code, the runtime function a
-     sample in a system library (a lock, a wait, a system call) came from. A heuristic (a stale return address can stand
-     first); 32 words, which a waiting thread's stack always has above it */
-  { const u64* sp=(const u64*)(uintptr_t)((ucontext_t*)uc)->uc_mcontext.mc_rsp; u64 lo=(u64)(uintptr_t)__ehdr_start, hi=(u64)(uintptr_t)&g_samp_pc;
-    g_samp_caller=0; for(int i=0;i<32;i++) if(sp[i]>=lo && sp[i]<hi){ g_samp_caller=sp[i]; break; } }
+  /* the profiler's caller: the runtime function a sample in a system library (a lock, a wait, a system call) came from, the
+     first return address into the title on the frame-pointer chain (the runtime and the libraries linked into the title keep
+     rbp frames; a first stack word into the title named lifted functions whose pointers sat on the stack). Each frame must lie
+     above the last and within 1 MB of the interrupted stack pointer */
+  { const ucontext_t* u=(const ucontext_t*)uc; u64 lo=(u64)(uintptr_t)__ehdr_start, hi=(u64)(uintptr_t)&g_samp_pc;
+    u64 sp=(u64)u->uc_mcontext.mc_rsp, fp=(u64)u->uc_mcontext.mc_rbp;
+    g_samp_caller=0;
+    for(int i=0;i<16 && fp>=sp && fp-sp<(1u<<20) && !(fp&7);i++){
+      const u64* f=(const u64*)(uintptr_t)fp; u64 ret=f[1];
+      if(ret>=lo && ret<hi){ g_samp_caller=ret; break; }
+      if(f[0]<=fp) break;
+      fp=f[0]; } }
 #else
   (void)uc; g_samp_pc=0;
 #endif
