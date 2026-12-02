@@ -287,6 +287,43 @@ static int guarded_copy(uint8_t *dst, const uint8_t *src, size_t n) {
     NVN_GUARDED(memset(dst, 0, n); return -1);
     memcpy(dst, src, n); NVN_GUARD_END(); return 0;
 }
+// A level whose bytes go to the image as they are (VKF_COPY) is read straight into its staging memory, and a large one in bands of whole block rows
+// on the texture workers (vk_sparse.inc), the upload thread helping: a streaming burst of 100-300 MB of textures took 20-40 ms of one frame on the
+// translation thread, a copy through a buffer of its own included. A band of block rows is contiguous in the storage (blocks fill x, then y)
+typedef struct { volatile LONG pend; } up_join;
+typedef struct { VkBuffer sb; VkDeviceSize so; VkBufferImageCopy r; size_t size; uint32_t level, layer; volatile LONG err; } up_level;
+typedef struct { s2tex_surface q; const uint8_t *src; size_t src_size; uint8_t *dst; size_t row; up_level *lv; up_join *j; } up_band;
+static void up_band_run(void *arg) {
+    up_band *b = arg;
+    if (guarded_deswizzle(&b->q, b->src, b->src_size, b->dst, b->row, b->row * b->q.height)) InterlockedExchange(&b->lv->err, 1);
+    InterlockedDecrement(&b->j->pend); free(b);
+}
+enum { UP_BAND_BYTES = 256u << 10, UP_BANDS = 8 };
+// level k (nvn_texio_surface: 1 linear rows at row, else block-linear) into p, lrow bytes a row; bands on the workers when it is large and 2D
+static void up_read(const s2tex_surface *s, int k, const uint8_t *src, size_t src_size, size_t row, uint8_t *p, size_t lrow, up_level *lv, up_join *j) {
+    if (k == 1) {
+        for (uint32_t y = 0; y < s->height; y++) if (guarded_copy(p + y * lrow, src + y * row, lrow)) { lv->err = 1; return; }
+        return;
+    }
+    size_t lsize = lrow * s->height * (s->depth ? s->depth : 1);
+    uint32_t unit = 8u << s->block_height, units = (s->height + unit - 1) / unit, nb = (uint32_t)(lsize / UP_BAND_BYTES);
+    if (nb > UP_BANDS) nb = UP_BANDS;
+    if (nb > units) nb = units;
+    if (nb < 2 || s->depth > 1) { if (guarded_deswizzle(s, src, src_size, p, lrow, lrow * s->height)) lv->err = 1; return; }
+    s2tex_surface q = *s;
+    if (!q.gobs_x) q.gobs_x = (uint32_t)(((uint64_t)s->width * s->bytes_per_block + 63) / 64);
+    uint32_t ub = (units + nb - 1) / nb;
+    for (uint32_t y0 = 0; y0 < s->height; y0 += ub * unit) {
+        up_band *b = malloc(sizeof *b);
+        uint64_t off = s2tex_offset(&q, 0, y0, 0);   // y0 starts a block row: the row of blocks' first byte
+        if (!b || off > src_size) { free(b); lv->err = 1; continue; }
+        b->q = q; b->q.height = s->height - y0 < ub * unit ? s->height - y0 : ub * unit;
+        b->src = src + off; b->src_size = src_size - (size_t)off; b->dst = p + (size_t)y0 * lrow; b->row = lrow; b->lv = lv; b->j = j;
+        InterlockedIncrement(&j->pend);
+        run_job_add(up_band_run, b);
+    }
+}
+
 // The "one" of a component type, for the alpha that 3-component formats gain
 static void expand_rgb(const uint8_t *src, uint8_t *dst, size_t texels, uint32_t bpb, int nvn_format) {
     uint32_t comp = bpb / 3, flags = vkf_get(nvn_format)->flags;
@@ -327,6 +364,8 @@ static int64_t upload(vkt_image *im, const tex_t *t, VkCommandBuffer cb) {
                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     img_batch b; b.n = 0; b.src = VK_NULL_HANDLE;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
+    up_join uj = {0}; up_level *ul = NULL; uint32_t nul = 0;   // VKF_COPY levels read straight into staging (up_read), recorded once all are read
+    if (fi->conv == VKF_COPY && im->aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ul = calloc((size_t)im->levels * im->layers, sizeof *ul);
     if (pf_fast_on() && fi->conv == VKF_ASTC_BC7 && !im->trim && !is3d && !im->sp) {   // levels the prefetch made, while the storage is as it read it
         pf_ready *r = ready_take(t); int ok = r != NULL;
         if (ok) ok = r->span && !nvn_dirty_since_span(r->span, t->mem, (size_t)t->L.size, r->stamp) && r->n >= (uint32_t)im->levels * im->layers;
@@ -358,6 +397,18 @@ static int64_t upload(vkt_image *im, const tex_t *t, VkCommandBuffer cb) {
             if (k < 0) { if (!level) { static int n; if (n++ < 8) VKRED("texture %ux%u format %s: level %u layer %u is not addressable in its storage", im->w, im->h, fi->name, level, layer); } continue; }
             uint32_t lw = mip(im->w, dl), lh = im->vtype == VK_IMAGE_VIEW_TYPE_1D || im->vtype == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? 1 : mip(im->h, dl), ld = is3d ? mip(im->depth, dl) : 1;
             size_t lrow = (size_t)s.width * s.bytes_per_block, lsize = lrow * s.height * s.depth;
+            if (ul) {
+                VkBuffer sb; VkDeviceSize so; uint8_t *p = vkm_staging(lsize ? lsize : 1, fi->vbpb >= 4 ? fi->vbpb : 4, &sb, &so);
+                if (!p) continue;
+                VkImageAspectFlags asp = (im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) && !(im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT : im->aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT ? im->aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT : im->aspect;
+                up_level *lv = &ul[nul++];
+                lv->sb = sb; lv->so = so; lv->size = lsize; lv->level = level; lv->layer = layer;
+                lv->r = (VkBufferImageCopy){so, s.width * fi->bw, s.height * fi->bh, {asp, dl, is3d ? 0 : layer, 1}, {0, 0, 0}, {lw, lh, ld}};
+                uint64_t tm0 = now_ns();
+                up_read(&s, k, t->mem + base, (size_t)(t->L.size - base), row, p, lrow, lv, &uj);
+                atomic_fetch_add(&s_tm_read, now_ns() - tm0);
+                continue;
+            }
             uint8_t *lin = malloc(lsize ? lsize : 1);
             int rc; uint64_t tm0 = now_ns();
             if (k == 1) {   // linear: rows at the texture's stride
@@ -423,6 +474,16 @@ static int64_t upload(vkt_image *im, const tex_t *t, VkCommandBuffer cb) {
             atomic_fetch_add(&s_tm_stage, now_ns() - tm0);
             free(conv); free(lin);
         }
+    if (ul) {
+        uint64_t tj = now_ns();
+        while (uj.pend) if (!sp_help()) SwitchToThread();
+        atomic_fetch_add(&s_tm_join, now_ns() - tj);
+        for (uint32_t i = 0; i < nul; i++) {
+            if (ul[i].err) { static int n; if (n++ < 8) VKRED("texture %ux%u format %s: level %u layer %u storage could not be read", im->w, im->h, fi->name, ul[i].level, ul[i].layer); continue; }
+            ib_add(&b, im, cb, ul[i].sb, ul[i].r); total += (int64_t)ul[i].size;
+        }
+        free(ul);
+    }
     // A texture is whole before anything reads it: left to arrive later, a texture a compute pass reads gave results the game then read back, and it crashed on them at frame 120
     if (im->as) {
         tex_async *a = im->as; uint64_t tj = now_ns();

@@ -205,7 +205,8 @@ void vkt_sparse_touch(vkt_image *im, unsigned level, unsigned layer, unsigned n)
 // A tile's content, made on a worker: one region for a tile, one per level for a tail
 typedef struct { uint32_t level, x0, y0, cw, ch, rt, ih; size_t size; uint8_t *data; } sp_region;
 typedef struct tex_async { struct sp_job *done; SRWLOCK lk; volatile LONG pending, dead; } tex_async;
-typedef struct sp_job { struct sp_job *next; vkt_sparse *s; uint32_t y, i, nr; sp_region r[8]; tex_async *ta; uint8_t *lin; uint32_t w, h, bw, bh, srgb; } sp_job;
+typedef struct sp_job { struct sp_job *next; vkt_sparse *s; uint32_t y, i, nr; sp_region r[8]; tex_async *ta; uint8_t *lin; uint32_t w, h, bw, bh, srgb;
+                       void (*run)(void *); void *arg; } sp_job;   // run: a job of its own kind (vk_tex.c's deswizzle bands), freed after it ran
 static sp_job *volatile g_sj_head; static sp_job *g_sj_tail; static SRWLOCK g_sj_lk = SRWLOCK_INIT; static CONDITION_VARIABLE g_sj_cv = CONDITION_VARIABLE_INIT;
 static volatile LONG g_sj_out; static int g_sj_threads;
 static void sp_job_free(sp_job *j) { for (uint32_t k = 0; k < j->nr; k++) free(j->r[k].data); free(j->lin); free(j); }
@@ -279,13 +280,14 @@ static void sp_tex_job_run(sp_job *j) {   // a level of a texture (vk_tex.c uplo
     InterlockedDecrement(&g_sj_out);
     if (!InterlockedDecrement(&a->pending) && a->dead) ta_free(a);
 }
+static void sp_run_job_run(sp_job *j) { j->run(j->arg); free(j); InterlockedDecrement(&g_sj_out); }
 // The replay waits for a texture: rather than spin, it takes the next job of a texture from the queue (they go ahead of the tiles). 1 when it ran one
 static int sp_help(void) {
     AcquireSRWLockExclusive(&g_sj_lk);
-    sp_job *j = g_sj_head && g_sj_head->ta ? g_sj_head : NULL;
+    sp_job *j = g_sj_head && (g_sj_head->ta || g_sj_head->run) ? g_sj_head : NULL;
     if (j) { g_sj_head = j->next; if (!g_sj_head) g_sj_tail = NULL; }
     ReleaseSRWLockExclusive(&g_sj_lk);
-    if (j) sp_tex_job_run(j);
+    if (j) { if (j->run) sp_run_job_run(j); else sp_tex_job_run(j); }
     return j != NULL;
 }
 static unsigned __stdcall sp_worker(void *arg) {
@@ -295,6 +297,7 @@ static unsigned __stdcall sp_worker(void *arg) {
         while (!g_sj_head) SleepConditionVariableSRW(&g_sj_cv, &g_sj_lk, INFINITE, 0);
         sp_job *j = g_sj_head; g_sj_head = j->next; if (!g_sj_head) g_sj_tail = NULL;
         ReleaseSRWLockExclusive(&g_sj_lk);
+        if (j->run) { sp_run_job_run(j); continue; }
         if (j->ta) { sp_tex_job_run(j); continue; }
         vkt_sparse *s = j->s;
         if (!s->dead) sp_job_run(j);
@@ -306,6 +309,15 @@ static unsigned __stdcall sp_worker(void *arg) {
 }
 static void sp_workers_start(void) { if (!g_sj_threads) { g_sj_threads = 1; int nw = vkc_int("sj_threads", 4); if (nw < 1) nw = 1; if (nw > 32) nw = 32;   // NXRT_VK_SJ_THREADS
     for (int k = 0; k < nw; k++) CloseHandle((HANDLE)_beginthreadex(NULL, 256 << 10, sp_worker, NULL, 0, NULL)); } }
+// A job of its own kind, ahead of the tiles (the replay waits for it, and helps with sp_help)
+static void run_job_add(void (*run)(void *), void *arg) {
+    sp_workers_start();
+    sp_job *j = calloc(1, sizeof *j); if (!j) { run(arg); return; }
+    j->run = run; j->arg = arg; InterlockedIncrement(&g_sj_out);
+    AcquireSRWLockExclusive(&g_sj_lk);
+    j->next = g_sj_head; g_sj_head = j; if (!g_sj_tail) g_sj_tail = j;
+    ReleaseSRWLockExclusive(&g_sj_lk); WakeConditionVariable(&g_sj_cv);
+}
 static void tex_job_add(vkt_image *im, uint8_t *lin, uint32_t w, uint32_t h, int bw, int bh, int srgb, uint32_t dl, uint32_t layer) {
     sp_workers_start();
     if (!im->as) { im->as = calloc(1, sizeof *im->as); InitializeSRWLock(&im->as->lk); }
