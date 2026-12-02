@@ -1,4 +1,4 @@
-// Submissions, batching and the completion thread (vk_submit.h; docs/m5-vulkan.md §3.4). Every queue submission that signals the GPU timeline goes
+// Submissions, batching, the submit thread and the completion thread (vk_submit.h; docs/m5-vulkan.md §3.4). Every queue submission that signals the GPU timeline goes
 // through here, so timeline values reach the queue in increasing order: a value is assigned at commit, and committed submissions are handed to the
 // queue in commit order. The ordering rule of the NVN layer (nvn_mtl.h, gfx_backend.h): every visible effect of GPU completion happens only after
 // the GPU has actually completed the submission.
@@ -32,6 +32,13 @@ static SRWLOCK g_lk = SRWLOCK_INIT;         // slots, order, value assignment
 static CONDITION_VARIABLE g_cv = CONDITION_VARIABLE_INIT;   // a slot freed / a value completed
 static CONDITION_VARIABLE g_submit_cv = CONDITION_VARIABLE_INIT;
 static HANDLE g_thread; static _Atomic int g_stop;
+// The submit thread makes every queue submission of committed slots, without g_lk held during the call: a vkQueueSubmit2 is a system call into the
+// GPU driver on the console (0.3 ms each, 5 ms a frame), and the thread that made it while holding g_lk kept the translation thread from beginning
+// its next submission. Others ask for a pass (flush_locked); vks_flush asks and waits for it. One submitter keeps the values in order on the queue
+static HANDLE g_submit_thread;
+static CONDITION_VARIABLE g_flush_cv = CONDITION_VARIABLE_INIT;   // a pass asked for, a pass done
+static uint64_t g_flush_req, g_flush_done;                        // passes asked for / done (under g_lk)
+static uint64_t flush_locked(void);
 static int g_batch = 4;                     // NXRT_VK_BATCH: committed submissions held back before one queue submit
 static int g_completion_wake;              // NXRT_VK_COMPLETION_WAKE=1: A/B the idle completion-thread wakeup
 static _Atomic uint64_t g_subs, g_qsubs, g_empty, g_posted;
@@ -68,13 +75,18 @@ static int slot_take(void) {
             { extern int vkc_int(const char *, int); if (vkc_int("up_barrier", 1)) vk_mem_barrier(s->up, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT); }
             return i;
         }
-        ReleaseSRWLockExclusive(&g_lk); vks_flush(); AcquireSRWLockExclusive(&g_lk);
+        flush_locked();   // the slots free once the GPU completes them: it must have them
         SleepConditionVariableSRW(&g_cv, &g_lk, 50, 0);
     }
 }
 
-// Hands every pending slot to the queue in one call. Caller holds g_lk
-static void flush_locked(void) {
+// Asks the submit thread for a pass; returns its number. Caller holds g_lk
+static uint64_t flush_locked(void) { uint64_t pass = ++g_flush_req; WakeAllConditionVariable(&g_flush_cv); return pass; }
+
+// The submit thread's pass: every pending slot that may go (in value order, up to one the deferred recorder has not ended) in one vkQueueSubmit2.
+// Called with g_lk held, which it drops around the call: the slots stay pending meanwhile, so none is freed or taken again, and only this thread
+// moves a slot from pending to submitted
+static void submit_pass_locked(void) {
     if (atomic_load(&g_vk.lost)) return;
     VkSubmitInfo2 si[NSLOT]; VkCommandBufferSubmitInfo cbi[NSLOT][2]; VkSemaphoreSubmitInfo sig[NSLOT]; int n = 0; uint64_t last = 0;
     slot_t *batch[NSLOT];
@@ -91,6 +103,7 @@ static void flush_locked(void) {
         last = s->value;
     }
     if (!n) return;
+    ReleaseSRWLockExclusive(&g_lk);
     VTR0();
     AcquireSRWLockExclusive(&g_vk.qlock);
     if (vtr0_) for (int k = 0; k < n; k++)
@@ -98,6 +111,7 @@ static void flush_locked(void) {
     VkResult r = vkQueueSubmit2(g_vk.q, (uint32_t)n, si, VK_NULL_HANDLE);
     ReleaseSRWLockExclusive(&g_vk.qlock);
     VTR1("vkQueueSubmit2");
+    AcquireSRWLockExclusive(&g_lk);
     if (r != VK_SUCCESS) {
         VKRED("vkQueueSubmit2 failed (%d) for %d submissions up to %llu", r, n, (unsigned long long)last);
         vk_lost("a submit", r);
@@ -111,7 +125,29 @@ static void flush_locked(void) {
     atomic_fetch_add(&g_qsubs, 1);
     if (g_completion_wake) WakeConditionVariable(&g_submit_cv);
 }
-void vks_flush(void) { AcquireSRWLockExclusive(&g_lk); flush_locked(); ReleaseSRWLockExclusive(&g_lk); }
+static unsigned __stdcall submit_main(void *arg) {
+    (void)arg;
+    SetThreadDescription(GetCurrentThread(), L"vk submit");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    AcquireSRWLockExclusive(&g_lk);
+    while (!atomic_load(&g_stop) && !atomic_load(&g_vk.lost)) {
+        if (g_flush_done == g_flush_req) { SleepConditionVariableSRW(&g_flush_cv, &g_lk, 100, 0); continue; }
+        uint64_t pass = g_flush_req;
+        submit_pass_locked();
+        g_flush_done = pass;
+        WakeAllConditionVariable(&g_flush_cv);
+    }
+    g_flush_done = g_flush_req; WakeAllConditionVariable(&g_flush_cv);   // nobody waits on a pass that will not come
+    ReleaseSRWLockExclusive(&g_lk);
+    return 0;
+}
+// Every committed submission that may go is on the queue when this returns (the submit thread's pass)
+void vks_flush(void) {
+    AcquireSRWLockExclusive(&g_lk);
+    uint64_t pass = flush_locked();
+    while (g_flush_done < pass && g_submit_thread && !atomic_load(&g_stop) && !atomic_load(&g_vk.lost)) SleepConditionVariableSRW(&g_flush_cv, &g_lk, 100, 0);
+    ReleaseSRWLockExclusive(&g_lk);
+}
 
 static void post_run(post_t *p) {
     if (p->kind == 1) { if (p->mode == 1) *p->val += p->v; else *p->val = p->v; }
@@ -184,14 +220,18 @@ int vks_init(void) {
     g_completion_wake = wake && !strcmp(wake, "1");
     for (int i = 0; i < NSLOT; i++) slot_init(&g_slot[i]);
     atomic_store(&g_stop, 0);
+    g_submit_thread = (HANDLE)_beginthreadex(NULL, 0, submit_main, NULL, 0, NULL);
     g_thread = (HANDLE)_beginthreadex(NULL, 0, completion_main, NULL, 0, NULL);
-    return g_thread ? 0 : -1;
+    return g_thread && g_submit_thread ? 0 : -1;
 }
 
 void vks_shutdown(void) {
     if (!g_thread) return;
     vks_finish();
-    atomic_store(&g_stop, 1); WaitForSingleObject(g_thread, 5000); CloseHandle(g_thread); g_thread = NULL;
+    atomic_store(&g_stop, 1);
+    AcquireSRWLockExclusive(&g_lk); WakeAllConditionVariable(&g_flush_cv); ReleaseSRWLockExclusive(&g_lk);
+    if (g_submit_thread) { WaitForSingleObject(g_submit_thread, 5000); CloseHandle(g_submit_thread); g_submit_thread = NULL; }
+    WaitForSingleObject(g_thread, 5000); CloseHandle(g_thread); g_thread = NULL;
     for (int i = 0; i < NSLOT; i++) { if (g_slot[i].pool) vkDestroyCommandPool(g_vk.dev, g_slot[i].pool, NULL); free(g_slot[i].posts.v); memset(&g_slot[i], 0, sizeof g_slot[i]); }
     g_norder = 0; g_cur = -1;
 }

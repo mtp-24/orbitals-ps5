@@ -27,7 +27,7 @@ int vks_post_fn_reserved(uint64_t token, void (*fn)(void *), void *arg);
 void vks_post_unreserve(uint64_t token);
 void vks_split(void);
 uint64_t vks_commit(void);                    // gfx_sub_commit: ends the submission, returns its fence value
-void vks_flush(void);                         // hands every committed submission to the queue (one vkQueueSubmit2)
+void vks_flush(void);                         // every committed submission on the queue when it returns (the submit thread's pass)
 int vks_wait(uint64_t fence, uint64_t timeout_ns);   // 1 when the GPU has completed fence and its CPU effects are applied (0 timeout_ns = poll)
 void vks_finish(void);                        // flush, then wait for all of it
 int vks_owner(void);                          // the slot this thread is recording into, -1 = none (staging ownership)
