@@ -144,28 +144,27 @@ def radv(env: dict[str, str]) -> None:
     if host_llvm.is_dir():
         env["PATH"] = os.pathsep.join([str(host_llvm), env["PATH"]])
         env["LLVM_CONFIG"] = str(host_llvm / "llvm-config")
+    # The patches go onto the pinned source only: a tree without the marker of this patch set (another set's, or none, as
+    # after a run stopped while patching or a refresh that dropped it) is made again rather than read for which patches it
+    # holds. A tree cannot be read that way: a changed patch neither applies nor reverses, and with -f an applied hunk
+    # applies a second time by fuzz (os_time.c had its clock twice)
     marker = src / ".applied-patches"
-    if src.is_dir() and marker.is_file() and marker.read_text().strip() != patch_digest():
+    if src.is_dir() and (not marker.is_file() or marker.read_text().strip() != patch_digest()):
         shutil.rmtree(src)
         shutil.rmtree(work, ignore_errors=True)
     if not (src / ".revision").is_file():
         PROVENANCE.unlink(missing_ok=True)   # build-radv.sh skips the source tree while the provenance matches
     if not (src / ".revision").is_file() or not (work / "build.ninja").is_file():
         subprocess.run(["bash", "tools/build-radv.sh", "release"], cwd=VULKAN, env=env, check=True)
-    if not marker.is_file() or marker.read_text().strip() != patch_digest():
-        # -f: no questions. Without it macOS patch answers its own "Unreversed patch detected! Ignore -R?" with yes, so the
-        # reverse dry run of a patch not applied succeeded and every patch counted as applied: none ever was. -f also turns
-        # off -N's already-applied check (a forward dry run of an applied patch succeeds by fuzz), so the reverse run goes
-        # first: a run stopped after some patches (no marker yet) must not apply them twice
-        def dry(*flags: str) -> bool:
-            return subprocess.run(["patch", "-d", str(src), "-p1", "-f", "--dry-run", "-s", *flags, "-i", str(patch)],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if not marker.is_file():
+        # onto the pinned source (above), each patch checked whole first. -f: no questions (macOS patch otherwise answers
+        # its own "Unreversed patch detected! Ignore -R?" with yes); --fuzz=0: a patch that no longer fits is an error
         for patch in sorted(PATCHES.glob("*.patch")):
-            if dry("-R"):
-                continue
-            if not dry():
-                sys.exit(f"{patch.name} neither applies to {src} nor is in it")
-            subprocess.run(["patch", "-d", str(src), "-p1", "-f", "-i", str(patch)], check=True)
+            def run(*flags: str) -> int:
+                return subprocess.run(["patch", "-d", str(src), "-p1", "-f", "--fuzz=0", "-s", *flags, "-i", str(patch)],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            if run("--dry-run") or run():
+                sys.exit(f"{patch.name} does not apply to the pinned source {src} (the tree is made again on the next run)")
         marker.write_text(patch_digest() + "\n")
     subprocess.run(["ninja", "-C", str(work), "src/amd/vulkan/libvulkan_radeon.a"], env=env, check=True)
     RADV_ARCHIVE.parent.mkdir(parents=True, exist_ok=True)

@@ -49,28 +49,16 @@
     }
     return 0;
  }
-@@ -1035,11 +1041,16 @@
-          mtx_lock(&out->lock);
-       } else {
-          /* A flip waiting for its frame, or an image held: wait for either. */
-+         /* The deadline on the kernel's monotonic clock, the wait's: os_time_get_nano()
-+          * is the time stamp counter on the console, lined up with it once. */
-+         const uint64_t now = os_time_get_nano();
-+         const uint64_t wake = MIN2(deadline, now + UINT64_C(20000000));
-          struct timespec until;
--         const uint64_t wake = MIN2(deadline, os_time_get_nano() + UINT64_C(20000000));
--         until.tv_sec = wake / 1000000000;
--         until.tv_nsec = wake % 1000000000;
+@@ -1039,7 +1045,7 @@
+          const uint64_t wake = MIN2(deadline, os_time_get_nano() + UINT64_C(20000000));
+          until.tv_sec = wake / 1000000000;
+          until.tv_nsec = wake % 1000000000;
 -         cnd_timedwait(&out->changed, &out->lock, &until);
-+         timespec_get(&until, TIME_MONOTONIC);
-+         const uint64_t at = (uint64_t)until.tv_sec * 1000000000 + (uint64_t)until.tv_nsec + (wake > now ? wake - now : 0);
-+         until.tv_sec = at / 1000000000;
-+         until.tv_nsec = at % 1000000000;
 +         u_cnd_monotonic_timedwait(&out->changed, &out->lock, &until);
        }
     }
  }
-@@ -1052,7 +1063,7 @@
+@@ -1052,7 +1058,7 @@
     mtx_lock(&out->lock);
     for (uint32_t i = 0; i < count; i++)
        out->buffer[chain->first + indices[i]].held = false;
@@ -79,7 +67,7 @@
     mtx_unlock(&out->lock);
     return VK_SUCCESS;
  }
-@@ -1068,7 +1079,7 @@
+@@ -1068,7 +1074,7 @@
     mtx_lock(&out->lock);
     out->buffer[buffer].held = false;
     if (chain->retired) {
@@ -88,7 +76,7 @@
        mtx_unlock(&out->lock);
        return VK_ERROR_OUT_OF_DATE_KHR;
     }
-@@ -1088,7 +1099,7 @@
+@@ -1088,7 +1094,7 @@
     out->queue_count++;
     out->buffer[buffer].pending = true;
     chain->in_flight++;
@@ -97,7 +85,7 @@
     mtx_unlock(&out->lock);
     return VK_SUCCESS;
  }
-@@ -1108,13 +1119,13 @@
+@@ -1108,13 +1114,13 @@
     /* Its flips use its fences: they go first. */
     mtx_lock(&out->lock);
     while (chain->in_flight)

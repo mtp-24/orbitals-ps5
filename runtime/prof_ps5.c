@@ -19,7 +19,8 @@ int kernel_thread_pc(KThread* t, u64* pc);
 enum { THREADS = 256, FUNCS = 1 << 16, OFFS = 1 << 14, MODS = 16, TICK_NS = 5000000ull, WINDOW_NS = 10000000000ull };
 
 typedef struct { u64 host, guest; } Entry;
-static Entry* g_ent; static u32 g_nent; static u64 g_lo, g_hi;
+static Entry* g_ent; static u32 g_nent; static u64 g_lo, g_hi, g_end;   /* g_end: the lifted code's end (lift_end_ps5.c) */
+void swr_lifted_end(void);
 extern char __ehdr_start[];   /* lld: the title's image. Its code ends before its data, so below this file's counters (.bss) */
 
 typedef struct { u64 key; u32 n; } Bucket;   /* open addressing: key 0 is empty */
@@ -78,7 +79,7 @@ static void count(Bucket* t, u32 size, u64 key){
 
 /* the game function a host pc is in, or 0 */
 static u64 guest_of(u64 pc){
-  if(pc<g_lo || pc>g_hi+0x100000) return 0;
+  if(pc<g_lo || pc>=g_end) return 0;
   u32 lo=0, hi=g_nent; while(hi-lo>1){ u32 m=(lo+hi)/2; if(g_ent[m].host<=pc) lo=m; else hi=m; }
   return g_ent[lo].guest; }
 
@@ -116,7 +117,7 @@ static void write_window(u64 seconds){
     fprintf(f,"  thread %3llu %-24s running %3.0f%%   game %3.0f%%  runtime %3.0f%%  waits %3.0f%%  other %3.0f%%\n",(unsigned long long)t->id,t->name,
             100.0*t->running/t->ticks,100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1)); }
   if(g_focus){ ThreadCount* t=&g_ftc; u32 pcs=t->game+t->runtime+t->wait+t->other;
-    fprintf(f,"  focus (nvn translation)            samples %5u   game %3.0f%%  runtime %3.0f%%  waits %3.0f%%  other %3.0f%%\n",pcs,
+    fprintf(f,"  focus thread                       samples %5u   game %3.0f%%  runtime %3.0f%%  waits %3.0f%%  other %3.0f%%\n",pcs,
             100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1));
     fprintf(f,"\nfocus thread's runtime (offset + 1, %% of its samples):\n"); top(f,g_foff,OFFS,pcs,40,"  %6.2f%%  +%llx\n");
     fprintf(f,"\nfocus thread's libkernel samples by the nearest named function (%% of its samples):\n");
@@ -167,6 +168,8 @@ void plat_prof_start(int boot){
   for(u32 i=0;i<g_nent;i++){ g_ent[i].host=(u64)(uintptr_t)g_mod->entry_fn[i]; g_ent[i].guest=g_mod->entry_addr[i];
     if(g_ent[i].host<g_lo) g_lo=g_ent[i].host; if(g_ent[i].host>g_hi) g_hi=g_ent[i].host; }
   qsort(g_ent,g_nent,sizeof *g_ent,ent_cmp);
+  { u64 e=(u64)(uintptr_t)swr_lifted_end;   /* the marker behind the last lifted function; elsewhere (another link order), the old 1 MB */
+    g_end= e>g_hi && e-g_hi<0x100000? e : g_hi+0x100000; }
   kfn_init();
   pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a,256*1024);
   if(pthread_create(&t,&a,prof_thread,NULL)==0) pthread_detach(t);

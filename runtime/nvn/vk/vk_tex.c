@@ -10,6 +10,7 @@
 #include "nvn_dirty.h"
 #include "nvn_texio.h"
 #include "s2tex.h"
+#include "plat.h"   // plat_sleep_ns (the texture joins)
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -476,7 +477,7 @@ static int64_t upload(vkt_image *im, const tex_t *t, VkCommandBuffer cb) {
         }
     if (ul) {
         uint64_t tj = now_ns();
-        while (uj.pend) if (!sp_help()) SwitchToThread();
+        while (uj.pend) if (!sp_help()) plat_sleep_ns(50000);   // as the join below
         atomic_fetch_add(&s_tm_join, now_ns() - tj);
         for (uint32_t i = 0; i < nul; i++) {
             if (ul[i].err) { static int n; if (n++ < 8) VKRED("texture %ux%u format %s: level %u layer %u storage could not be read", im->w, im->h, fi->name, ul[i].level, ul[i].layer); continue; }
@@ -487,7 +488,9 @@ static int64_t upload(vkt_image *im, const tex_t *t, VkCommandBuffer cb) {
     // A texture is whole before anything reads it: left to arrive later, a texture a compute pass reads gave results the game then read back, and it crashed on them at frame 120
     if (im->as) {
         tex_async *a = im->as; uint64_t tj = now_ns();
-        while (a->pending) if (!sp_help()) SwitchToThread();
+        while (a->pending) if (!sp_help()) plat_sleep_ns(50000);   // nothing to help with: the rest is on the workers. A sleep, not a
+        // yield: this thread is above them, and a yield on the console gives way only to its own priority or higher, so a worker
+        // waiting on this CPU would not run while it spun
         atomic_fetch_add(&s_tm_join, now_ns() - tj);
         AcquireSRWLockExclusive(&a->lk); sp_job *j = a->done; a->done = NULL; ReleaseSRWLockExclusive(&a->lk);
         sp_job *back = NULL;

@@ -151,6 +151,7 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
     if missing:
         raise SystemExit(f"{generated}: generation.json lists units that are missing ({', '.join(missing[:5])})")
     files += [(f, Path("lift") / f.with_suffix(".o").name, "lift") for f in units]
+    files.append((RT / "lift_end_ps5.c", Path("rt/lift_end_ps5.o"), "rt"))   # right after the lifted code (its end, prof_ps5.c)
     objects = []
     for source, relative, rule in files:
         obj = OBJ / relative

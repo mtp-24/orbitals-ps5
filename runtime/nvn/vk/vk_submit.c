@@ -164,8 +164,10 @@ static void post_run(post_t *p) {
 static unsigned __stdcall completion_main(void *arg) {
     (void)arg;
     SetThreadDescription(GetCurrentThread(), L"vk completion");
-#ifdef _WIN32   /* the sampling profiler (plat.c) is Windows only */
+#ifdef _WIN32   /* the sampling profilers: plat.c, prof_ps5.c */
     { const char *e = getenv("SWR_PROF_FOCUS"); if (e && !strcmp(e, "completion")) { extern volatile DWORD g_host_focus_tid; g_host_focus_tid = GetCurrentThreadId(); extern void plat_prof_add_focus_thread(HANDLE h); plat_prof_add_focus_thread(GetCurrentThread()); } }
+#elif defined(__PS5__)
+    { const char *e = getenv("SWR_PROF_FOCUS"); if (e && !strcmp(e, "completion")) { extern void plat_prof_add_focus_thread(HANDLE h); plat_prof_add_focus_thread(GetCurrentThread()); } }
 #endif
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     while (!atomic_load(&g_stop) && !atomic_load(&g_vk.lost)) {

@@ -59,3 +59,25 @@
  
  void
  os_time_nanosleep_until(int64_t deadline)
+--- a/src/util/cnd_monotonic.c
++++ b/src/util/cnd_monotonic.c
+@@ -131,6 +131,19 @@
+    struct timespec rel_time;
+    timespec_sub_saturate(&rel_time, abs_time, &now_time);
+    int rt = pthread_cond_timedwait_relative_np(&cond->cond, mtx, &rel_time);
++#elif defined(__PROSPERO__)
++   /* abs_time is on os_time_get_nano()'s clock (as the Windows path above
++    * reads it). On the PlayStation 5 that is the time stamp counter, lined up
++    * with the kernel's monotonic clock once (os_time.c), so the deadline the
++    * kernel waits for is that clock's now plus the time left: a drift between
++    * the two would make every wait here spin or sleep past its deadline. */
++   const int64_t now_ns = os_time_get_nano();
++   const struct timespec now_time = {.tv_sec = now_ns / 1000000000, .tv_nsec = now_ns % 1000000000};
++   struct timespec rel_time, kernel_time;
++   timespec_sub_saturate(&rel_time, abs_time, &now_time);
++   timespec_get(&kernel_time, TIME_MONOTONIC);
++   timespec_add(&kernel_time, &kernel_time, &rel_time);
++   int rt = pthread_cond_timedwait(&cond->cond, mtx, &kernel_time);
+ #else
+    int rt = pthread_cond_timedwait(&cond->cond, mtx, abs_time);
+ #endif
