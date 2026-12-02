@@ -34,13 +34,15 @@ the original platform when the selected layout has no usable texture.
 Bottom acceptance swaps the checked EKeys accept/back copies after their static
 initializer; it does not swap physical face-button input. Enhanced Input redirects
 are made identity mappings before the original virtual call, excluding destructors,
-with no object reads after that call. A generated Game.ini overlay supplies the PC
-UI contexts only when bottom acceptance and a non-Nintendo layout are both enabled.
-Selecting Nintendo on restart stops applying that overlay.
+with no object reads after that call. The runtime's generated user `Game.ini`
+(`user_config/Orbitals/Saved/Config/Switch2/Game.ini` beside the executable, written by
+`runtime/orbitals_user_config.c`) carries a section with the PC UI contexts only when
+bottom acceptance and a non-Nintendo layout are both enabled. Selecting Nintendo on
+restart leaves that section out.
 
 Bottom acceptance requires directory-backed RomFS and permission to write the generated
 overlay beside the executable. The runtime verifies that the generated `Game.ini`
-was mounted before enabling the accept/back and input redirect hooks. With
+was mounted with the layout's section before enabling the accept/back and input redirect hooks. With
 `romfs.bin` or a failed overlay, it keeps the original button positions and can
 still use the selected prompt graphics.
 

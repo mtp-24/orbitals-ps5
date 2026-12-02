@@ -98,7 +98,7 @@ static int overlay(const char* host, int di, int* has_game_ini){
       while(f>=0 && strcmp(fn[f].name,d.name)){ last=f; f=fn[f].next_sib; }
       if(f>=0){ free(fn[f].host); fn[f].host=strdup(p); fn[f].size=d.size; }
       else { f=add_file(d.name,di,d.size,p); if(last<0) dn[di].first_file=f; else fn[last].next_sib=f; }
-      if(has_game_ini && d.size && !strcmp(p+g_overlay_len,"/Orbitals/Saved/Config/Switch2/Game.ini"))
+      if(has_game_ini && d.size && p[g_overlay_len]=='/' && !strcmp(p+g_overlay_len+1,ORBITALS_USER_GAME_INI))
         *has_game_ini=1;
       LOG("RomFS overlay: %s (%llu bytes)\n",p+g_overlay_len,(unsigned long long)d.size); added++;
     }
@@ -114,6 +114,21 @@ static void romfs_overlay(const char* path, int* has_game_ini){
   LOG("RomFS: overlay %s, %d files\n",path,n);
 }
 
+/* the host file the tree being built serves at a RomFS path ("a/b/c.ini"), NULL when none */
+static const char* romfs_host_of(const char* path){
+  int d=0; char part[256];
+  for(;;){
+    const char* slash=strchr(path,'/');
+    if(!slash) break;
+    size_t n=(size_t)(slash-path); if(n>=sizeof part) return NULL;
+    memcpy(part,path,n); part[n]=0; path=slash+1;
+    int c=dn[d].first_child; while(c>=0 && strcmp(dn[c].name,part)) c=dn[c].next_sib;
+    if(c<0) return NULL; d=c;
+  }
+  for(int f=dn[d].first_file;f>=0;f=fn[f].next_sib) if(!strcmp(fn[f].name,path)) return fn[f].host;
+  return NULL;
+}
+
 static u32 rhash(u32 parent, const char* s){ u32 h=parent^123456789u; for(;*s;s++){ h=(h>>5)|(h<<27); h^=(u8)*s; } return h; }
 
 static u32 hcount(u32 n){ if(n<3) return 3; if(n<19) return n|1; u32 c=n; while(!(c%2)||!(c%3)||!(c%5)||!(c%7)||!(c%11)||!(c%13)||!(c%17)) c++; return c; }
@@ -127,7 +142,7 @@ static void romfs_build(const char* dir){
     romfs_overlay(o,NULL); }
   romfs_overlay(getenv("SWR_ROMFS_EXTRA_OVERLAY"),NULL);
   int user_config_mounted=0;
-  romfs_overlay(orbitals_user_config_overlay(),&user_config_mounted);
+  romfs_overlay(orbitals_user_config_overlay(romfs_host_of(ORBITALS_USER_GAME_INI)),&user_config_mounted);
   orbitals_user_config_mounted(user_config_mounted);
   /* table offsets */
   u32 doff=0; for(int i=0;i<ndn;i++){ dn[i].off=doff; doff+=0x18+((strlen(dn[i].name)+3)&~3u); }

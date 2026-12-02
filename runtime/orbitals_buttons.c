@@ -27,7 +27,6 @@ static int g_accept_bottom;   /* button_accept_bottom=1: Enhanced Input's Switch
 /* the layout's section of the user Game.ini (orbitals_user_config.c writes the file), NULL when the layout needs none */
 const char* orbitals_layout_game_ini(void){
   if(!g_layout || !g_accept_bottom) return NULL;
-  LOG("Orbitals: accept on the bottom button (%s, Unreal user config)\n",g_layout==1? "xbox" : "playstation");
   return
     "; button_accept_bottom: the UI's input contexts are the PC version's ones\n"
     "[/Script/MoreporkUI.MoreporkDeveloperSettings]\n"
