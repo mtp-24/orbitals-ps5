@@ -1361,7 +1361,7 @@ enum { AQ_N = 64, AQ_PRESENTS = 2, AQ_FN = 1024 };
 typedef struct {
     int kind; uint64_t seq, serial; int origin_ll, n; uint64_t *h;
     win_t *w; int idx; const tex_t *t; int crop[4]; double period;
-    const void *native; uint64_t frame_number, submitted_tick, ticket;
+    const void *native; uint64_t frame_number, submitted_tick, ticket, guest_ns;
 } aop_t;   // kind 1 submit, 2 present
 static aop_t g_aq[AQ_N];
 static _Atomic uint64_t g_aq_tail;   // last queued op; also read by waiters before taking g_aq_mu
@@ -1389,7 +1389,7 @@ static unsigned __stdcall aq_main(void *arg) {
         if (op.kind == 1) { submit_now(op.serial, op.origin_ll, op.n, op.h); free(op.h); }
         else if (op.kind == 2) {
             gfx_enter();
-            uint64_t tk = gfx_nvn_present(op.t, op.period, op.crop, op.native, op.frame_number, op.submitted_tick);
+            uint64_t tk = gfx_nvn_present(op.t, op.period, op.crop, op.native, op.frame_number, op.submitted_tick, op.guest_ns);
             gfx_leave();
             op.ticket = tk;
         }
@@ -1694,9 +1694,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         uint64_t submitted_tick = frame_number ? swr_guest_ticks() : 0;
         if (aq_on()) {
             aop_t op = {2}; op.w = o; op.idx = idx; op.t = t; memcpy(op.crop, crop, sizeof op.crop); op.period = present_period(o) / 1e9;
-            op.native = o->native; op.frame_number = frame_number; op.submitted_tick = submitted_tick;
+            op.native = o->native; op.frame_number = frame_number; op.submitted_tick = submitted_tick; op.guest_ns = t0;
             gfx_leave(); aq_push(&op); gfx_enter();   // queued (aq_push sets the window ticket): the gate is the translation thread's to pass
-        } else o->ticket[idx] = gfx_nvn_present(t, present_period(o) / 1e9, crop, o->native, frame_number, submitted_tick);
+        } else o->ticket[idx] = gfx_nvn_present(t, present_period(o) / 1e9, crop, o->native, frame_number, submitted_tick, t0);
     }
     gfx_leave();
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0); atomic_fetch_add(&g_nvn_cyc, thread_cyc() - c0);

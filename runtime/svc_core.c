@@ -836,19 +836,8 @@ static u32 smx_pull(SmxStream* s, float* mix, u32 frames, u32 oc){
   if(take<frames) s->underruns++;
   return take; }
 
-/* the virtual output device: 240 frames every 5 ms of guest time, the same quantum as the renderer */
-static void smx_tick(void){
-  extern u64 guest_ns(void); u64 now=guest_ns();
-  const u32 oc=(u32)swr_audio_output_channels();
-  for(int round=0; round<8; round++){
-    float mix[SWR_AUDIO_FRAMES*6];
-    int active=0;
-    pm_lock(&g_smx_lk);
-    for(SmxStream* s=g_smx;s;s=s->next) if(s->opened) active=1;
-    if(!active){ g_smx_deadline=0; pm_unlock(&g_smx_lk); return; }
-    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;
-    if(now<g_smx_deadline){ pm_unlock(&g_smx_lk); return; }
-    memset(mix,0,sizeof mix);
+/* call with g_smx_lk held: one quantum of every open stream added into mix (oc channels), the game told there is room */
+static void smx_mix(float* mix, u32 oc, u64 now){
     for(SmxStream* s=g_smx;s;s=s->next){
       if(!s->opened) continue;
       smx_pull(s,mix,SWR_AUDIO_FRAMES,oc);
@@ -865,6 +854,36 @@ static void smx_tick(void){
         s->writes=s->written=s->ticks=s->fill_sum=s->fill_max=0;
         s->stat_time=now; s->peak=0; }
     }
+}
+/* The streams locked to the output (swr_audio_set_pull): the output worker takes each quantum from the game's ring when the device takes it,
+   so the ring's read index, the game's audio clock (a Bink movie times its pictures by it), moves as the sound is played. Pushed through the
+   output queue on smx_tick's own timer instead, it moved one queue (about 55 ms) before the sound was heard, and the movies' pictures ran that
+   far ahead of their sound */
+static int g_smx_pulled;
+static int smx_pull_output(float* mix, unsigned frames, unsigned oc){
+  extern u64 guest_ns(void);
+  if(frames!=SWR_AUDIO_FRAMES || (oc!=2 && oc!=6)) return 0;
+  pm_lock(&g_smx_lk);
+  int active=0; for(SmxStream* s=g_smx;s;s=s->next) if(s->opened) active=1;
+  if(active) smx_mix(mix,oc,guest_ns());
+  pm_unlock(&g_smx_lk);
+  return active; }
+
+/* the virtual output device: 240 frames every 5 ms of guest time, the same quantum as the renderer */
+static void smx_tick(void){
+  extern u64 guest_ns(void); u64 now=guest_ns();
+  if(__atomic_load_n(&g_smx_pulled,__ATOMIC_ACQUIRE)) return;   /* the output takes them itself */
+  const u32 oc=(u32)swr_audio_output_channels();
+  for(int round=0; round<8; round++){
+    float mix[SWR_AUDIO_FRAMES*6];
+    int active=0;
+    pm_lock(&g_smx_lk);
+    for(SmxStream* s=g_smx;s;s=s->next) if(s->opened) active=1;
+    if(!active){ g_smx_deadline=0; pm_unlock(&g_smx_lk); return; }
+    if(!g_smx_deadline || now>g_smx_deadline+50000000ull) g_smx_deadline=now;
+    if(now<g_smx_deadline){ pm_unlock(&g_smx_lk); return; }
+    memset(mix,0,sizeof mix);
+    smx_mix(mix,oc,now);
     u64 end=g_smx_deadline+5000000ull;
     g_smx_deadline=end;
     pm_unlock(&g_smx_lk);
@@ -1436,6 +1455,9 @@ void svc_core_init(void){
   g_msg_event=kevent_new("applet msg",0); g_launch_ev=kevent_new("launchable",0); g_res_ev=kevent_new("res change",0); g_opmode_ev=kevent_new("opmode",0);
   g_aud_ev=kevent_new("audio renderer",0);
   pm_init(&g_aout_lk); pm_init(&g_smx_lk);
+#if defined(__PS5__)
+  if(swr_audio_set_pull(smx_pull_output)) __atomic_store_n(&g_smx_pulled,1,__ATOMIC_RELEASE);   /* sceAudioOutOutput is the clock */
+#endif
   /* the runtime keeps signaling these, so we hold a reference and a game closing its handles can't free them */
   kobj_ref(&g_msg_event->o); kobj_ref(&g_launch_ev->o); kobj_ref(&g_res_ev->o); kobj_ref(&g_opmode_ev->o); kobj_ref(&g_aud_ev->o);
   /* glibc accounts for the runtime's static TLS in each pthread's stack.  The

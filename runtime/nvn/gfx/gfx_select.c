@@ -90,13 +90,13 @@ int gfx_nvn_frame_history(const void *native, NvnFrameInfo *out, int capacity) {
 }
 
 uint64_t gfx_nvn_present(const tex_t *t, double period, const int crop[4],
-                         const void *native, uint64_t number, uint64_t tick) {
+                         const void *native, uint64_t number, uint64_t tick, uint64_t guest_ns) {
 #ifdef NXRT_GFX_VK
-    if (number) {
-        extern uint64_t vk_gfx_present_native(const tex_t *, double, const int[4], const void *, uint64_t, uint64_t);
-        return vk_gfx_present_native(t, period, crop, native, number, tick);
+    if (number || (guest_ns && be() == &vk_gfx_ops)) {
+        extern uint64_t vk_gfx_present_native(const tex_t *, double, const int[4], const void *, uint64_t, uint64_t, uint64_t);
+        return vk_gfx_present_native(t, period, crop, native, number, tick, guest_ns);
     }
 #endif
-    (void)native; (void)number; (void)tick;
+    (void)native; (void)number; (void)tick; (void)guest_ns;
     return gfx_present(t, period, crop);
 }

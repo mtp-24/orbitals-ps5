@@ -18,7 +18,7 @@ void vkp_set_resolver(vkp_resolve_fn fn);
 // Enqueue one present; returns its ticket at once. serial 0 = nothing to show (the test pattern); wait_value: GPU timeline value the frame's work signals;
 // period: the least time the previous image stays on screen (s, 0 = none); crop: x, y, w, h in the texture (NULL = all of it); flip: GL's lower-left origin
 uint64_t vkp_enqueue(uint64_t serial, double period, uint64_t wait_value, const int crop[4], int flip,
-                     const void *native, uint64_t frame_number, uint64_t submitted_tick, char *capture_path);
+                     const void *native, uint64_t frame_number, uint64_t submitted_tick, uint64_t guest_ns, char *capture_path);
 void vkp_wait(uint64_t ticket);             // until that present has been handed to the GPU (or dropped)
 void vkp_flush(void);                       // until every enqueued present has
 uint64_t vkp_count(void);                   // presents handed to the GPU so far

@@ -15,7 +15,7 @@
 #include <string.h>
 
 enum { PQ = 4, NFR = 3, TRING = 256, STAT_N = 300 };
-typedef struct { uint64_t serial, wait_value; double period; int crop[4], has_crop, flip; uint64_t t_enq, frame; const void *native; uint64_t frame_number, submitted_tick; char *capture_path; } pq_item;
+typedef struct { uint64_t serial, wait_value; double period; int crop[4], has_crop, flip; uint64_t t_enq, frame; const void *native; uint64_t frame_number, submitted_tick, t_guest; char *capture_path; } pq_item;
 typedef struct { VkCommandPool pool; VkCommandBuffer cb; VkSemaphore acq; VkFence fence; VkDescriptorSet ds; int used; } frame_t;
 typedef struct { VkImage image; VkImageView view; VkSemaphore ready; } present_image;
 
@@ -38,9 +38,15 @@ static struct {
     int upscale_logged;
     int stretch_wide;
     _Atomic int step; _Atomic uint64_t step_t, step_value;   // where the present thread is, since when (vkp_liveness_report)
+    // the picture delay (lat_main): lat_tl counts the presents' finished pictures, lat_guest[k % LAT_N] when the game presented picture k
+    // lat_pw: on screen through VK_KHR_present_wait (present id k), instead of the picture's end on the GPU plus a refresh
+    VkSemaphore lat_tl; _Atomic uint64_t lat_n; uint64_t lat_guest[64]; VkSwapchainKHR lat_sc[64]; HANDLE lat_thread; int lat_pw;
 } g_p;
 
 static uint64_t t0_ns;
+enum { LAT_N = 64 };
+static unsigned __stdcall lat_main(void *arg);
+int vkc_int(const char *name, int def);   // vk_ctl.c
 
 // The present thread's step, for the stall report: a present that never ends blocks the game's next acquire, and the game
 // then waits on its frame sync with nothing else in the log
@@ -428,10 +434,17 @@ static int present_one(const pq_item *it) {
 
     VkSemaphoreSubmitInfo wait[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, f->acq, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0},
                                      {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, g_vk.tl, it->wait_value, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0}};
-    VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, img->ready, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    VkSemaphoreSubmitInfo sig[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, img->ready, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0},
+                                    {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, NULL, g_p.lat_tl, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0}};
+    uint32_t nsig = 1;
+    uint64_t lat_k = 0; VkPresentIdKHR pid = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, NULL, 1, &lat_k};
+    if (g_p.lat_tl && it->t_guest) {   // for lat_main: the picture's present id, or its end on the GPU
+        lat_k = atomic_load(&g_p.lat_n) + 1; g_p.lat_guest[lat_k % LAT_N] = it->t_guest; g_p.lat_sc[lat_k % LAT_N] = g_p.sc;
+        if (!g_p.lat_pw) { sig[1].value = lat_k; nsig = 2; }
+    }
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, f->cb, 0};
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, it->wait_value ? 2u : 1u, wait, 1, &cbi, 1, &sig};
-    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 1, &img->ready, 1, &g_p.sc, &idx, NULL};
+    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, NULL, 0, it->wait_value ? 2u : 1u, wait, 1, &cbi, nsig, sig};
+    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, lat_k && g_p.lat_pw ? &pid : NULL, 1, &img->ready, 1, &g_p.sc, &idx, NULL};
     // On one queue a wait for work behind it never ends, so the frame's value must be on the queue first: the flush in present_main can come while the frame is still being recorded or
     // committed. (Not the long-race stall in CHANGES_SWITCH2RECOMP.md: that one outlived this)
     step(PS_SUBMITTED_WAIT, it->wait_value);
@@ -441,6 +454,7 @@ static int present_one(const pq_item *it) {
     r = vkQueueSubmit2(g_vk.q, 1, &si, f->fence);
     VkResult pr = r == VK_SUCCESS ? vkQueuePresentKHR(g_vk.q, &pi) : r;
     ReleaseSRWLockExclusive(&g_vk.qlock);
+    if (lat_k && r == VK_SUCCESS && (g_p.lat_pw ? pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR : 1)) atomic_store(&g_p.lat_n, lat_k);
     step(PS_IDLE, 0);
     f->used = r == VK_SUCCESS;
     if (r != VK_SUCCESS) { VKRED("present submit failed (%d)", r); vk_lost("a present", r); return -1; }
@@ -587,8 +601,53 @@ int vkp_init(int mode) {
     g_p.cap_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     atomic_store(&g_p.stop, 0);
     g_p.thread = (HANDLE)_beginthreadex(NULL, 0, present_main, NULL, 0, NULL);
+    {   // the picture delay (lat_main)
+        VkSemaphoreTypeCreateInfo tci = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci, 0};
+        g_p.lat_pw = g_vk.has.present_id && g_vk.has.present_wait && vkWaitForPresentKHR && vkc_int("present_wait_av", 1);
+        if (g_p.thread && vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_p.lat_tl) == VK_SUCCESS) {
+            g_p.lat_thread = (HANDLE)_beginthreadex(NULL, 0, lat_main, NULL, 0, NULL);
+            if (!g_p.lat_thread) { vkDestroySemaphore(g_vk.dev, g_p.lat_tl, NULL); g_p.lat_tl = VK_NULL_HANDLE; }
+        }
+    }
     atomic_store(&g_vk.presenting, g_p.thread != NULL);
     return g_p.thread ? 0 : -1;
+}
+
+// The picture delay: from the game's present to its picture on screen, by VK_KHR_present_wait (the PS5's VideoOut answers it with the flip shown,
+// ps5/mesa-patches/ps5_mesa-videoout-present-wait-shown.patch). Without it, to its picture finished on the GPU plus one refresh: that misses the
+// time a finished picture waits for its flip, which grows as frames get lighter, so the sound drifted ahead. The audio output waits as long
+// (swr_audio_set_video_delay_ns), so a movie the game times by its sound clock (Bink) is heard with its pictures
+static unsigned __stdcall lat_main(void *arg) {
+    (void)arg; extern void swr_audio_set_video_delay_ns(uint64_t ns);
+    uint64_t k = 0, refresh = 16683333; double ema = 0; uint64_t n_log = 0; double lmin = 1e18, lmax = 0, lsum = 0; unsigned ln = 0;
+    while (!atomic_load(&g_p.stop)) {
+        uint64_t have = atomic_load(&g_p.lat_n);
+        if (have <= k) { Sleep(2); continue; }
+        if (have - k >= LAT_N) k = have - 1;   // fell behind: the entries in between are overwritten
+        uint64_t want = k + 1; VkResult r;
+        if (g_p.lat_pw) {
+            VkSwapchainKHR sc = g_p.lat_sc[want % LAT_N];
+            if (sc != g_p.sc) { k = want; continue; }   // made again since (a resize): its presents are gone
+            r = vkWaitForPresentKHR(g_vk.dev, sc, want, 200000000ull);
+            if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) { k = want; continue; }
+        } else {
+            VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &g_p.lat_tl, &want};
+            r = vkWaitSemaphores(g_vk.dev, &wi, 200000000ull);
+        }
+        if (r == VK_TIMEOUT) continue;
+        if (r != VK_SUCCESS) break;
+        uint64_t now = now_ns(), g = g_p.lat_guest[want % LAT_N]; k = want;
+        if (!g || now < g || now - g > 1000000000ull) continue;
+        double lat = (double)(now - g);
+        ema = ema ? ema + (lat - ema) * 0.05 : lat;
+        if (g_p.lat_pw) refresh = 0;   // on screen already
+        swr_audio_set_video_delay_ns((uint64_t)ema + refresh);
+        if (lat < lmin) lmin = lat; if (lat > lmax) lmax = lat; lsum += lat; ln++;
+        if (++n_log % 600 == 0) { VKLOG("picture delay, last %u frames: game present to picture %s %.1f ms average (%.1f - %.1f); the sound waits %.1f ms",
+                                        ln, g_p.lat_pw ? "on screen" : "done", lsum / ln / 1e6, lmin / 1e6, lmax / 1e6, (ema + refresh) / 1e6); lmin = 1e18; lmax = lsum = 0; ln = 0; }
+    }
+    return 0;
 }
 
 void vkp_shutdown(void) {
@@ -597,6 +656,7 @@ void vkp_shutdown(void) {
     atomic_store(&g_p.stop, 1);
     AcquireSRWLockExclusive(&g_p.lk); WakeAllConditionVariable(&g_p.cv); ReleaseSRWLockExclusive(&g_p.lk);
     WaitForSingleObject(g_p.thread, 5000); CloseHandle(g_p.thread); g_p.thread = NULL; atomic_store(&g_vk.presenting, 0);
+    if (g_p.lat_thread) { WaitForSingleObject(g_p.lat_thread, 5000); CloseHandle(g_p.lat_thread); g_p.lat_thread = NULL; }
     AcquireSRWLockExclusive(&g_vk.qlock); vkQueueWaitIdle(g_vk.q); ReleaseSRWLockExclusive(&g_vk.qlock);
     for (int i = 0; i < NFR; i++) { frame_t *f = &g_p.fr[i]; vkDestroyCommandPool(g_vk.dev, f->pool, NULL); vkDestroySemaphore(g_vk.dev, f->acq, NULL); vkDestroyFence(g_vk.dev, f->fence, NULL); }
     destroy_swapchain_views();
@@ -606,6 +666,7 @@ void vkp_shutdown(void) {
     vkDestroySampler(g_vk.dev, g_p.samp, NULL); vkDestroyImageView(g_vk.dev, g_p.dummy_view, NULL); vkDestroyImage(g_vk.dev, g_p.dummy, NULL); vk_free_mem(&g_p.dummy_mem);
     if (g_p.cap_buf) { vkDestroyBuffer(g_vk.dev, g_p.cap_buf, NULL); vk_free_mem(&g_p.cap_mem); }
     if (g_p.surf) vkDestroySurfaceKHR(g_vk.inst, g_p.surf, NULL);
+    if (g_p.lat_tl) vkDestroySemaphore(g_vk.dev, g_p.lat_tl, NULL);
     CloseHandle(g_p.cap_ev);
     memset(&g_p, 0, sizeof g_p);
 }
@@ -613,13 +674,13 @@ void vkp_shutdown(void) {
 void vkp_set_resolver(vkp_resolve_fn fn) { g_p.resolve = fn; }
 
 uint64_t vkp_enqueue(uint64_t serial, double period, uint64_t wait_value, const int crop[4], int flip,
-                     const void *native, uint64_t frame_number, uint64_t submitted_tick, char *capture_path) {
+                     const void *native, uint64_t frame_number, uint64_t submitted_tick, uint64_t guest_ns, char *capture_path) {
     if (!g_p.thread) { free(capture_path); return 0; }
     AcquireSRWLockExclusive(&g_p.lk);
     while (g_p.in - g_p.read >= PQ) SleepConditionVariableSRW(&g_p.cv, &g_p.lk, 100, 0);   // only when the present thread is a whole queue behind
     pq_item *it = &g_p.q[g_p.in % PQ];
     { extern uint64_t vk_game_frame(void); memset(it, 0, sizeof *it); it->frame = vk_game_frame(); } it->serial = serial; it->period = period; it->wait_value = wait_value; it->flip = flip; it->t_enq = now_ns();
-    it->native = native; it->frame_number = frame_number; it->submitted_tick = submitted_tick;
+    it->native = native; it->frame_number = frame_number; it->submitted_tick = submitted_tick; it->t_guest = guest_ns;
     it->capture_path = capture_path;
     if (crop) { memcpy(it->crop, crop, sizeof it->crop); it->has_crop = 1; }
     uint64_t tk = ++g_p.in;

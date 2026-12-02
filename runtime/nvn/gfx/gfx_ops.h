@@ -26,5 +26,6 @@ extern const gfx_backend_ops vk_gfx_ops;     // src/nxrt/vk
 // has run the choice is fixed: a later call with another name fails
 int nxrt_gfx_select(const char *name);
 const char *nxrt_gfx_name(void);   // the backend in use (choosing the default if nothing chose yet)
+// guest_ns: now_ns() when the game presented (0: unknown), for the backend's picture delay (the audio output waits as long, vk_present.c)
 uint64_t gfx_nvn_present(const tex_t *t, double period, const int crop[4],
-                         const void *native, uint64_t number, uint64_t tick);
+                         const void *native, uint64_t number, uint64_t tick, uint64_t guest_ns);
