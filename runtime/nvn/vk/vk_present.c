@@ -40,7 +40,8 @@ static struct {
     _Atomic int step; _Atomic uint64_t step_t, step_value;   // where the present thread is, since when (vkp_liveness_report)
     // the picture delay (lat_main): lat_tl counts the presents' finished pictures, lat_guest[k % LAT_N] when the game presented picture k
     // lat_pw: on screen through VK_KHR_present_wait (present id k), instead of the picture's end on the GPU plus a refresh
-    VkSemaphore lat_tl; _Atomic uint64_t lat_n; uint64_t lat_guest[64]; VkSwapchainKHR lat_sc[64]; HANDLE lat_thread; int lat_pw;
+    // lat_sc_lk: held by lat_main around a wait on a swapchain, and by make_swapchain to destroy one (no wait may use it then)
+    VkSemaphore lat_tl; _Atomic uint64_t lat_n; _Atomic uint64_t lat_guest[64]; VkSwapchainKHR lat_sc[64]; HANDLE lat_thread; int lat_pw; SRWLOCK lat_sc_lk;
 } g_p;
 
 static uint64_t t0_ns;
@@ -153,8 +154,10 @@ static int make_swapchain(void) {
     AcquireSRWLockExclusive(&g_vk.qlock); vkQueueWaitIdle(g_vk.q); ReleaseSRWLockExclusive(&g_vk.qlock);
     r = vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &sc);
     destroy_swapchain_views();
+    AcquireSRWLockExclusive(&g_p.lat_sc_lk);   // not while lat_main waits on it
     if (g_p.sc) vkDestroySwapchainKHR(g_vk.dev, g_p.sc, NULL);
     g_p.sc = VK_NULL_HANDLE;
+    ReleaseSRWLockExclusive(&g_p.lat_sc_lk);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) return 1;
     if (r != VK_SUCCESS) { VKRED("vkCreateSwapchainKHR %ux%u failed (%d)", ext.width, ext.height, r); return -1; }
     g_p.sc = sc; g_p.ext = ext; g_p.fmt = format.format;
@@ -189,7 +192,7 @@ static int make_swapchain(void) {
     return 0;
 fail:
     VKRED("could not initialize swapchain images or pipeline (%d)", r);
-    destroy_swapchain_views(); vkDestroySwapchainKHR(g_vk.dev, g_p.sc, NULL); g_p.sc = VK_NULL_HANDLE;
+    destroy_swapchain_views(); AcquireSRWLockExclusive(&g_p.lat_sc_lk); vkDestroySwapchainKHR(g_vk.dev, g_p.sc, NULL); g_p.sc = VK_NULL_HANDLE; ReleaseSRWLockExclusive(&g_p.lat_sc_lk);
     return -1;
 }
 
@@ -439,7 +442,7 @@ static int present_one(const pq_item *it) {
     uint32_t nsig = 1;
     uint64_t lat_k = 0; VkPresentIdKHR pid = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, NULL, 1, &lat_k};
     if (g_p.lat_tl && it->t_guest) {   // for lat_main: the picture's present id, or its end on the GPU
-        lat_k = atomic_load(&g_p.lat_n) + 1; g_p.lat_guest[lat_k % LAT_N] = it->t_guest; g_p.lat_sc[lat_k % LAT_N] = g_p.sc;
+        lat_k = atomic_load(&g_p.lat_n) + 1; atomic_store_explicit(&g_p.lat_guest[lat_k % LAT_N], it->t_guest, memory_order_relaxed); g_p.lat_sc[lat_k % LAT_N] = g_p.sc;
         if (!g_p.lat_pw) { sig[1].value = lat_k; nsig = 2; }
     }
     VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, NULL, f->cb, 0};
@@ -605,10 +608,13 @@ int vkp_init(int mode) {
         VkSemaphoreTypeCreateInfo tci = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
         VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci, 0};
         g_p.lat_pw = g_vk.has.present_id && g_vk.has.present_wait && vkWaitForPresentKHR && vkc_int("present_wait_av", 1);
+        InitializeSRWLock(&g_p.lat_sc_lk);
+#if defined(__PS5__)   // only the PS5's audio output waits for its pictures (audio.c av_delay)
         if (g_p.thread && vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_p.lat_tl) == VK_SUCCESS) {
             g_p.lat_thread = (HANDLE)_beginthreadex(NULL, 0, lat_main, NULL, 0, NULL);
             if (!g_p.lat_thread) { vkDestroySemaphore(g_vk.dev, g_p.lat_tl, NULL); g_p.lat_tl = VK_NULL_HANDLE; }
         }
+#endif
     }
     atomic_store(&g_vk.presenting, g_p.thread != NULL);
     return g_p.thread ? 0 : -1;
@@ -618,34 +624,43 @@ int vkp_init(int mode) {
 // ps5/mesa-patches/ps5_mesa-videoout-present-wait-shown.patch). Without it, to its picture finished on the GPU plus one refresh: that misses the
 // time a finished picture waits for its flip, which grows as frames get lighter, so the sound drifted ahead. The audio output waits as long
 // (swr_audio_set_video_delay_ns), so a movie the game times by its sound clock (Bink) is heard with its pictures
+static int dcmp_lat(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+// The target is the median of the last LAT_MED pictures (a picture's delay jumps by a frame or two from one to the next), published once there are
+// that many: the first presents at boot (shaders, pipelines) take hundreds of ms and would otherwise set a wait the sound then takes a minute to lose
+enum { LAT_MED = 31 };
 static unsigned __stdcall lat_main(void *arg) {
     (void)arg; extern void swr_audio_set_video_delay_ns(uint64_t ns);
-    uint64_t k = 0, refresh = 16683333; double ema = 0; uint64_t n_log = 0; double lmin = 1e18, lmax = 0, lsum = 0; unsigned ln = 0;
+    uint64_t k = 0, refresh = g_p.lat_pw ? 0 : 16683333; double win[LAT_MED], sorted[LAT_MED]; unsigned nwin = 0;
+    uint64_t n_log = 0; double lmin = 1e18, lmax = 0, lsum = 0, target = 0; unsigned ln = 0;
     while (!atomic_load(&g_p.stop)) {
         uint64_t have = atomic_load(&g_p.lat_n);
         if (have <= k) { Sleep(2); continue; }
-        if (have - k >= LAT_N) k = have - 1;   // fell behind: the entries in between are overwritten
+        if (have - k >= LAT_N - 8) k = have - 1;   // fell behind: the entries in between are being overwritten
         uint64_t want = k + 1; VkResult r;
         if (g_p.lat_pw) {
+            AcquireSRWLockShared(&g_p.lat_sc_lk);   // short waits: make_swapchain waits for this one to end
             VkSwapchainKHR sc = g_p.lat_sc[want % LAT_N];
-            if (sc != g_p.sc) { k = want; continue; }   // made again since (a resize): its presents are gone
-            r = vkWaitForPresentKHR(g_vk.dev, sc, want, 200000000ull);
-            if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) { k = want; continue; }
+            r = sc && sc == g_p.sc ? vkWaitForPresentKHR(g_vk.dev, sc, want, 20000000ull) : VK_ERROR_OUT_OF_DATE_KHR;
+            ReleaseSRWLockShared(&g_p.lat_sc_lk);
+            if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) { k = want; continue; }   // made again since (a resize): its presents are gone
         } else {
             VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &g_p.lat_tl, &want};
-            r = vkWaitSemaphores(g_vk.dev, &wi, 200000000ull);
+            r = vkWaitSemaphores(g_vk.dev, &wi, 20000000ull);
         }
         if (r == VK_TIMEOUT) continue;
-        if (r != VK_SUCCESS) break;
-        uint64_t now = now_ns(), g = g_p.lat_guest[want % LAT_N]; k = want;
+        if (r != VK_SUCCESS) { Sleep(100); k = want; continue; }
+        uint64_t now = now_ns(), g = atomic_load_explicit(&g_p.lat_guest[want % LAT_N], memory_order_relaxed); k = want;
         if (!g || now < g || now - g > 1000000000ull) continue;
         double lat = (double)(now - g);
-        ema = ema ? ema + (lat - ema) * 0.05 : lat;
-        if (g_p.lat_pw) refresh = 0;   // on screen already
-        swr_audio_set_video_delay_ns((uint64_t)ema + refresh);
+        win[nwin % LAT_MED] = lat; nwin++;
+        if (nwin >= LAT_MED) {
+            memcpy(sorted, win, sizeof sorted); qsort(sorted, LAT_MED, sizeof *sorted, dcmp_lat);
+            target = sorted[LAT_MED / 2] + (double)refresh;
+            swr_audio_set_video_delay_ns((uint64_t)target);
+        }
         if (lat < lmin) lmin = lat; if (lat > lmax) lmax = lat; lsum += lat; ln++;
         if (++n_log % 600 == 0) { VKLOG("picture delay, last %u frames: game present to picture %s %.1f ms average (%.1f - %.1f); the sound waits %.1f ms",
-                                        ln, g_p.lat_pw ? "on screen" : "done", lsum / ln / 1e6, lmin / 1e6, lmax / 1e6, (ema + refresh) / 1e6); lmin = 1e18; lmax = lsum = 0; ln = 0; }
+                                        ln, g_p.lat_pw ? "on screen" : "done", lsum / ln / 1e6, lmin / 1e6, lmax / 1e6, target / 1e6); lmin = 1e18; lmax = lsum = 0; ln = 0; }
     }
     return 0;
 }
