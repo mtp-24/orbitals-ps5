@@ -216,12 +216,13 @@ def samples(text):
     return [(float(t), int(f), float(d)) for t, f, d in REPLAY.findall(text)]
 
 
-# Both players walking (the left stick round the four directions, 2 s each, the second player a quarter turn behind; the camera left
-# alone so the scene stays comparable with the idle one): an idle co-op scene is not what players see, and moving both is where they
-# felt the frame rate drop
-STICK_L = ['20000000000', '40000000000', '80000000000', '10000000000']   # left stick y+ (bit 41), x+ (42), y- (43), x- (40)
+# Both players walking (the left stick round the four directions, 2 s each, the second player a quarter turn behind) and panning the
+# camera (the right stick right for 2 s, then left, the second player the other way): an idle co-op scene is not what players see, and
+# moving and panning is where they felt the frame rate drop
+STICK_L = [0x20000000000, 0x40000000000, 0x80000000000, 0x10000000000]   # left stick y+ (bit 41), x+ (42), y- (43), x- (40)
+PAN = [0x400000000000, 0x100000000000]                                     # right stick x+ (bit 46), x- (44)
 def walk_script(seconds, phase):
-    return ','.join(f'{t * 2000}:{STICK_L[(t + phase) % 4]}/2000' for t in range(seconds // 2 + 1))
+    return ','.join(f'{t * 2000}:{STICK_L[(t + phase) % 4] | PAN[(t + phase) % 2]:x}/2000' for t in range(seconds // 2 + 1))
 
 
 def measure(c, seconds, move=True):
