@@ -399,7 +399,7 @@ int vk_dev_open(const vk_dev_opts *o, const char *const *inst_exts, uint32_t n_i
       VKLOG("Vulkan startup options: NXRT_VK_SUBGROUP32=%d (stage mask %#x), NXRT_VK_SHARED_VOLATILE=%d, "
             "NXRT_VK_WARP_SYNC=%d, NXRT_VK_NO_CONTRACT=%d (configured NXRT_VK_WB_GPU=%d, NXRT_VK_SHADOW_LAZY=%d, NXRT_VK_FLIGHT=%d, NXRT_VK_STRETCH_WIDE=%d)",
             g_vk.sg32_stages != 0, g_vk.sg32_stages, g_vk.shared_volatile, g_vk.warp_sync, g_vk.no_contraction,
-            vkc_int("wb_gpu", 0), vkc_int("shadow_lazy", 1), vkc_int("flight", 1),
+            vkc_int("wb_gpu", 0), vkc_int("shadow_lazy", 1), vkf_on(),
             stretch && !strcmp(stretch, "1")); }
     g_vk.max_push_desc = 0;
     if (h->push_descriptor && vkCmdPushDescriptorSetKHR) {

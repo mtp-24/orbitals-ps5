@@ -23,12 +23,22 @@ static struct {
 } F;
 
 uint64_t vkf_key(const char *k) { return k ? strtoull(k, NULL, 16) : 0; }
-int vkf_wants(void) { return !atomic_load(&F.frozen) && (F.state >= 0) && vkc_int("flight", 1); }
+/* The recorder costs every draw a row (shader keys parsed, guest reads), every indirect draw a copy of its arguments and every present a blit:
+   on the PS5 (co-op spawn view, 4,370 draws) 2.3 ms of the translation thread's ~28 ms a frame, and frame time p95 45-49 -> 35 ms without it
+   (2026-12-03). Off there by default; NXRT_VK_FLIGHT=1 turns it on to catch a GPU freeze */
+int vkf_on(void) {
+#ifdef __PS5__
+    return vkc_int("flight", 0);
+#else
+    return vkc_int("flight", 1);
+#endif
+}
+int vkf_wants(void) { return !atomic_load(&F.frozen) && (F.state >= 0) && vkf_on(); }
 
 static int start(VkFormat fmt) {
     if (F.state) return F.state > 0;
     F.state = -1;
-    if (!vkc_int("flight", 1)) return 0;
+    if (!vkf_on()) return 0;
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, fmt, {IW, IH, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
     if (vkCreateImage(g_vk.dev, &ii, NULL, &F.img)) return 0;

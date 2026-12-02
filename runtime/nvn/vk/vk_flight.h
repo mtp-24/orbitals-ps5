@@ -28,6 +28,7 @@ void vkf_poll(void);                                               // present th
 int vkf_present(VkCommandBuffer cb, VkImage src, VkExtent2D ext, VkFormat fmt, uint64_t frame);   // src in TRANSFER_SRC_OPTIMAL; 1 when it recorded the copy
 void vkf_trigger(const char *label);                               // any thread
 const char *vkf_last(uint64_t *serial);                            // the last folder written and how many have been
+int vkf_on(void);     /* NXRT_VK_FLIGHT; off by default on PS5 (vk_flight.c) */
 int vkf_wants(void);
 int vkf_flashes(long frames, char *out, size_t cap, int min_blocks);                 // the frames among the last ones where much of the picture changed for one frame and came back: nothing is written to disk
 
