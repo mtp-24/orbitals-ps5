@@ -105,7 +105,7 @@ int orbitals_scene_available(void){ return scene_slot!=0; }
 int orbitals_scene_requested(void){ return __atomic_load_n(&scene_request,__ATOMIC_RELAXED); }
 
 void orbitals_scene_request(int height){
-  if(height==0 || height==540 || height==720 || height==900 || height==1080)
+  if(height==0 || height==540 || height==720 || height==810 || height==900 || height==1080)
     __atomic_store_n(&scene_request,height,__ATOMIC_RELAXED);
 }
 
@@ -121,7 +121,8 @@ void orbitals_scene_poll(void){
   }
   u32 next=scene_original;
   if(height){
-    float percent=height==540? 50.0f : height==720? 66.6667f : height==900? 83.3333f : 100.0f;
+    /* a share of the output: at 4K output 720 draws the scene at 2560x1440, 810 at 2880x1620, 900 at 3200x1800 */
+    float percent=height==540? 50.0f : height==720? 66.6667f : height==810? 75.0f : height==900? 83.3333f : 100.0f;
     memcpy(&next,&percent,sizeof next);
   }
   __atomic_store_n(bits,next,__ATOMIC_RELEASE);
