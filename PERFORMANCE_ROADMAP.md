@@ -116,6 +116,12 @@ are backed up in `build/orbitals-debug/codex-lowcpu-rollback`.
    `vkm_use` per binding stays (the memory sync is the other 28 %). Limits: 15–16 dynamic uniform buffers per set on NVIDIA / RADV
    (shaders with more keep the current path), none with push descriptors. Expected 1–2 ms of the 16 ms: worth a branch
    (`exp/dynamic-ubo`), validated by `tools/visual_suite` and `ab_stats.py`, not a release blocker.
+   **Measured on the PS5 (2026-12-03, co-op spawn view, 4,370 draws), not landed:** vertex and pixel sets with their uniform buffers,
+   push bank and driver segments dynamic (8 a stage), kept per submission and keyed by every other binding's inputs. 44 % of their sets
+   were bound again (65 % of all sets repeat within a submission with dynamic offsets, `NXRT_VK_SETSTATS`), but the translation thread
+   went from 24.9 to 27.3 ms a frame: the key needs each bindless handle word read from guest memory every draw (`ubk_read_u32`
+   3.5 -> 5.1 %), the missed sets read them again to write, and `radv_UpdateDescriptorSets` only fell from 5.5 to 4.8 %. A cache
+   would need its inputs cheaper than resolving the bindings (handle words versioned, not read), or it costs more than it saves.
 2. **Laptop — memory sync (`vkm_use` / `pool_sync`, ~28 %).** 53k uses a frame, 12-16k on the slow path, mostly ranges that
    are new every frame (ring-buffer uniforms); a bigger lookup table was measured useless. Candidate: resolve a ring
    buffer's pool window once per submission instead of per use.
