@@ -4,7 +4,7 @@
 /* fs: RomFS (built on the fly from an extracted romfs/ folder, or a romfs.bin), plus save data and SD card mapped
    to normal folders */
 #include "rt.h"
-#include "orbitals_buttons.h"
+#include "orbitals_user_config.h"
 #include <ctype.h>
 
 #define FS_NOTFOUND RC(2,1)
@@ -83,7 +83,7 @@ static void scan(const char* host, int di){
    e.g. Unreal's user config layer Orbitals/Saved/Config/Switch2/Engine.ini that the game looks for and the RomFS lacks.
    the game's folder is not touched */
 static size_t g_overlay_len;
-static int overlay(const char* host, int di, int* has_layout_ini){
+static int overlay(const char* host, int di, int* has_game_ini){
   PDir d; if(plat_dir_open(&d,host)) return 0;
   int added=0;
   while(plat_dir_next(&d)){
@@ -92,14 +92,14 @@ static int overlay(const char* host, int di, int* has_layout_ini){
       int c=dn[di].first_child, last=-1;
       while(c>=0 && strcmp(dn[c].name,d.name)){ last=c; c=dn[c].next_sib; }
       if(c<0){ c=add_dir(d.name,di); if(last<0) dn[di].first_child=c; else dn[last].next_sib=c; }
-      added+=overlay(p,c,has_layout_ini);
+      added+=overlay(p,c,has_game_ini);
     } else {
       int f=dn[di].first_file, last=-1;
       while(f>=0 && strcmp(fn[f].name,d.name)){ last=f; f=fn[f].next_sib; }
       if(f>=0){ free(fn[f].host); fn[f].host=strdup(p); fn[f].size=d.size; }
       else { f=add_file(d.name,di,d.size,p); if(last<0) dn[di].first_file=f; else fn[last].next_sib=f; }
-      if(has_layout_ini && d.size && !strcmp(p+g_overlay_len,"/Orbitals/Saved/Config/Switch2/Game.ini"))
-        *has_layout_ini=1;
+      if(has_game_ini && d.size && !strcmp(p+g_overlay_len,"/Orbitals/Saved/Config/Switch2/Game.ini"))
+        *has_game_ini=1;
       LOG("RomFS overlay: %s (%llu bytes)\n",p+g_overlay_len,(unsigned long long)d.size); added++;
     }
   }
@@ -107,10 +107,10 @@ static int overlay(const char* host, int di, int* has_layout_ini){
   return added;
 }
 
-static void romfs_overlay(const char* path, int* has_layout_ini){
+static void romfs_overlay(const char* path, int* has_game_ini){
   if(!path || !plat_is_dir(path)) return;
   g_overlay_len=strlen(path);
-  int n=overlay(path,0,has_layout_ini);
+  int n=overlay(path,0,has_game_ini);
   LOG("RomFS: overlay %s, %d files\n",path,n);
 }
 
@@ -126,9 +126,9 @@ static void romfs_build(const char* dir){
   { char o[1200]; snprintf(o,sizeof o,"%sromfs_overlay",g_datadir);
     romfs_overlay(o,NULL); }
   romfs_overlay(getenv("SWR_ROMFS_EXTRA_OVERLAY"),NULL);
-  int layout_mounted=0;
-  romfs_overlay(orbitals_layout_overlay(),&layout_mounted);
-  orbitals_layout_overlay_mounted(layout_mounted);
+  int user_config_mounted=0;
+  romfs_overlay(orbitals_user_config_overlay(),&user_config_mounted);
+  orbitals_user_config_mounted(user_config_mounted);
   /* table offsets */
   u32 doff=0; for(int i=0;i<ndn;i++){ dn[i].off=doff; doff+=0x18+((strlen(dn[i].name)+3)&~3u); }
   u32 foff=0; for(int i=0;i<nfn;i++){ fn[i].off=foff; foff+=0x20+((strlen(fn[i].name)+3)&~3u); }

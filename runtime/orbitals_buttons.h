@@ -5,6 +5,6 @@
 #include "rt.h"
 void orbitals_buttons_ini(const char* key, const char* value);
 void orbitals_buttons_install(const SwrModInfo* mod);
-const char* orbitals_layout_overlay(void);
+const char* orbitals_layout_game_ini(void);
 void orbitals_layout_overlay_mounted(int mounted);
 #endif

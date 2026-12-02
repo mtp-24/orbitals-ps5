@@ -24,28 +24,12 @@ static int g_layout;   /* 0 nintendo, 1 xbox, 2 playstation */
 static int g_layout_overlay_mounted;
 static int g_accept_bottom;   /* button_accept_bottom=1: Enhanced Input's Switch redirects taken out (experimental) */
 
-static int write_text(const char* path, const char* text){
-  FILE* f=fopen(path,"wb"); if(!f) return 0;
-  int ok=fputs(text,f)>=0;
-  if(fclose(f)) ok=0;
-  if(!ok) remove(path);
-  return ok;
-}
-
-const char* orbitals_layout_overlay(void){
+/* the layout's section of the user Game.ini (orbitals_user_config.c writes the file), NULL when the layout needs none */
+const char* orbitals_layout_game_ini(void){
   if(!g_layout || !g_accept_bottom) return NULL;
-  static char root[1200];
-  const char* name= g_layout==1? "xbox" : "playstation";
-  char dir[1400];
-  snprintf(root,sizeof root,"%sbutton_layout",g_exedir); plat_mkdir(root);
-  snprintf(root,sizeof root,"%sbutton_layout/%s",g_exedir,name); plat_mkdir(root);
-  static const char* parts[]={"Orbitals","Saved","Config","Switch2"};
-  size_t n=(size_t)snprintf(dir,sizeof dir,"%s",root);
-  for(unsigned i=0;i<4 && n<sizeof dir;i++){ n+=(size_t)snprintf(dir+n,sizeof dir-n,"/%s",parts[i]); plat_mkdir(dir); }
-  char path[1500];
-  snprintf(path,sizeof path,"%s/Game.ini",dir);
-  if(!write_text(path,
-    "; written by the runtime (button_accept_bottom): the UI's input contexts are the PC version's ones\n"
+  LOG("Orbitals: accept on the bottom button (%s, Unreal user config)\n",g_layout==1? "xbox" : "playstation");
+  return
+    "; button_accept_bottom: the UI's input contexts are the PC version's ones\n"
     "[/Script/MoreporkUI.MoreporkDeveloperSettings]\n"
     "!PlatformMappingContexts=ClearArray\n"
     "+PlatformMappingContexts=/Game/Orbitals/Input/UI/IMC_UI_Default.IMC_UI_Default\n"
@@ -53,10 +37,7 @@ const char* orbitals_layout_overlay(void){
     "+PlatformMappingContexts=/Game/Orbitals/Input/IMC_SpiritJug.IMC_SpiritJug\n"
     "+PlatformMappingContexts=/Game/Orbitals/Input/IMC_SettlementGames.IMC_SettlementGames\n"
     "+PlatformMappingContexts=/Game/Orbitals/Input/UI/IMC_UI_CRU.IMC_UI_CRU\n"
-    "+PlatformMappingContexts=/Game/Orbitals/Input/IMC_Default.IMC_Default\n")){
-    LOG("Orbitals: button layout %s: could not write %s\n",name,dir); return NULL; }
-  LOG("Orbitals: accept on the bottom button (Unreal user config from %s)\n",root);
-  return root;
+    "+PlatformMappingContexts=/Game/Orbitals/Input/IMC_Default.IMC_Default\n";
 }
 
 /* The Switch 2 mapping context redirects are not read from the config at run time (neither the user layer nor a replaced

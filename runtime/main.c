@@ -16,6 +16,7 @@ const char* g_runtime_version=SWR_RUNTIME_VERSION;
 #include "rt.h"
 #include "audio.h"
 #include "orbitals_buttons.h"
+#include "orbitals_user_config.h"
 #include <stdatomic.h>
 #include <sys/stat.h>
 static int g_opt_null_trap;   /* null_trap= in the ini */
@@ -236,6 +237,7 @@ static const char* ini_get(const char* k, const char* def){ for(int i=0;i<g_ini_
 static void ini_apply(const char* k, const char* v){
     if(!strcmp(k,"docked")) g_opt_docked=atoi(v);
     else if(!strncmp(k,"button_",7)) orbitals_buttons_ini(k,v);
+    else if(!strcmp(k,"audio_job_workers")) orbitals_user_config_ini(k,v);
     else if(!strcmp(k,"display_resolution")){
       char* end;
       long height=strtol(v,&end,10);
@@ -394,6 +396,7 @@ static const IniOpt INI_FG[]={
 
 static const IniOpt INI_AUDIO[]={
   {"audio_slowdown","1","1 = slow live audio smoothly when the PC cannot keep up; retain every queued sample (F1)"},
+  {"audio_job_workers","4","Orbitals (applies on restart): how many of the game's worker threads its Wwise audio engine renders on.\n;   0 = the game's own setting, with which the audio falls behind and plays slowed while the players move"},
 #ifdef __PS5__
   {"audio_channels","2","2 = stereo, 6 = 5.1 surround (the console's Audio Format setting picks how it reaches the TV or\n;   receiver; applies on restart)"},
 #endif
