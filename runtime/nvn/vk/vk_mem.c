@@ -771,8 +771,11 @@ static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *of
         g_seen[h] = (seen_t){.addr = addr, .len = len, .gen = gen, .ep = ep, .pgen = pgen, .buf = *buf, .off = *off, .pool = p};
         if (rc && p->nwin == 1) {   // the whole window, up to the next pool's start (route_matches' rule)
             uint64_t wlo = p->base + p->win_lo[0], whi = wlo + p->win_n[0], lo = p->lo > wlo ? p->lo : wlo, hi = p->hi < whi ? p->hi : whi;
-            if (route && route->pool == p && route->next_start < hi) hi = route->next_start;
-            if (route && route->pool == p && addr >= lo && addr < hi) rc[rc_slot(addr)] = (rc_t){lo, hi, wlo, p->buf[0], pgen};
+            // only a route of the current generation knows the next start (pool_find_route's overlap scan leaves an older one in place)
+            if (route && route->pool == p && route->generation == pgen && route->seq == seq) {
+                if (route->next_start < hi) hi = route->next_start;
+                if (addr >= lo && addr < hi) rc[rc_slot(addr)] = (rc_t){lo, hi, wlo, p->buf[0], pgen};
+            }
         }
         return 1;
     }
