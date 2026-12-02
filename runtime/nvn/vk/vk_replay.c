@@ -88,6 +88,7 @@ static rchunk *chunk_take(VkDeviceSize need) {
     vk_name((uint64_t)c->buf, VK_OBJECT_TYPE_BUFFER, "replay arena");
     return c;
 }
+static uint32_t g_sub_gen;   // counts the arenas: what arena() handed out lives until g_sub is cleared (each split and submission)
 // Host-visible memory the GPU reads in this submission (driver segments, expanded indices, copies of unaligned ranges)
 static void *arena(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) {
     if (!align) align = 16;
@@ -921,6 +922,22 @@ static VkBufferView tbuf_view(int tid, int ct, int writable) {   // a texel buff
 static int c0_ssbo_base(int st) { return st == 0 ? DMSH_C0_SSBO_VS : st == 1 ? DMSH_C0_SSBO_PS : st == 2 ? DMSH_C0_SSBO_GS : st == 5 ? DMSH_C0_SSBO_CS : -1; }
 static uint32_t g_draw_binst, g_dispatch_dim[3];
 static void put_range(uint8_t *d, unsigned off, uint64_t a, uint64_t n) { if (off + 12 <= DMSH_DRV_SIZE) { uint32_t s = (uint32_t)n; memcpy(d + off, &a, 8); memcpy(d + off + 8, &s, 4); } }
+// Driver segments and push blocks a draw binds, built on the stack and compared with the last one of their kind (NXRT_VK_SEG_REUSE=0: a new copy every
+// time): an unchanged one binds the arena copy made earlier in the same submission instead of another 2.5 KB into write-combined memory (the other Orbitals
+// recomp, pmocer-latibro, keeps c0 the same way). Kinds: c0 and c2 per stage (0-5), then the two push blocks
+enum { SEG_KINDS = 14 };
+typedef struct { uint32_t gen, n; VkBuffer buf; VkDeviceSize off; uint8_t bytes[DMSH_DRV_SIZE]; } seg_t;
+static seg_t *g_seg; static uint64_t g_seg_reused, g_seg_new;
+static int seg_put(int kind, const uint8_t *src, uint32_t n, VkDescriptorBufferInfo *o) {   // 0 when the arena has no room
+    static int on = -1; if (on < 0) { on = vkc_int("seg_reuse", 1); if (on) g_seg = calloc(SEG_KINDS, sizeof *g_seg); if (!g_seg) on = 0; }
+    seg_t *e = on ? &g_seg[kind] : NULL;
+    if (e && e->gen == g_sub_gen && e->n == n && e->buf && !memcmp(e->bytes, src, n)) { g_seg_reused++; *o = (VkDescriptorBufferInfo){e->buf, e->off, n}; return 1; }
+    VkBuffer ab; VkDeviceSize ao; uint8_t *d = arena(n, g_vk.props.limits.minUniformBufferOffsetAlignment, &ab, &ao);
+    if (!d) return 0;
+    memcpy(d, src, n); g_seg_new++; *o = (VkDescriptorBufferInfo){ab, ao, n};
+    if (e) { e->gen = g_sub_gen; e->n = n; e->buf = ab; e->off = ao; memcpy(e->bytes, src, n); }
+    return 1;
+}
 // A driver segment as the shader reads it (dmsh_abi.h): c0 the buffer tables and per-draw words, c2 the handle tables
 static void drv_fill(uint8_t *d, const vks_shader *sh, int st, int bank) {
     memset(d, 0, DMSH_DRV_SIZE);
@@ -1180,8 +1197,7 @@ static VkDescriptorSet write_set_(const vks_shader *sh, int st, int *swrites) {
             VkDescriptorBufferInfo *o = &bi[nw]; *o = (VkDescriptorBufferInfo){R0.zero, 0, ZERO_SIZE};
             if (b->kind == VKB_SUPPORT) *o = (VkDescriptorBufferInfo){R0.support, 0, SUPPORT_SIZE};
             else if (b->kind == VKB_CBUF && b->reg == DMSH_PUSH_BANK - 3) {
-                VkBuffer ab; VkDeviceSize ao; uint8_t *d = arena(DMSH_PUSH_SIZE, g_vk.props.limits.minUniformBufferOffsetAlignment, &ab, &ao);
-                if (d) { memcpy(d, S->push[st == 5], DMSH_PUSH_SIZE); *o = (VkDescriptorBufferInfo){ab, ao, DMSH_PUSH_SIZE}; }
+                seg_put(12 + (st == 5), S->push[st == 5], DMSH_PUSH_SIZE, o);
             }
             else if (b->kind == VKB_CBUF) { if (b->reg >= 0 && b->reg < 16) { *o = ubo_info(&S->ubo[st][b->reg]); if (ubstat_on()) ubstat_bind(S->ubo[st][b->reg].addr, o->range);
                 if (g_nubk && o->buffer != R0.zero) { int k = -1, c = ubk_cover(S->ubo[st][b->reg].addr, o->range, &k);
@@ -1194,8 +1210,8 @@ static VkDescriptorSet write_set_(const vks_shader *sh, int st, int *swrites) {
                 if (note) vsnote("c%d %llx+%llx%s ", b->reg, (unsigned long long)S->ubo[st][b->reg].addr, (unsigned long long)S->ubo[st][b->reg].size, o->buffer == R0.zero ? "(zeros)" : ""); } }
             else if (b->kind == VKB_C1) { if (sh->c1buf) *o = (VkDescriptorBufferInfo){sh->c1buf, sh->c1off, (sh->c1_len + 15) & ~15u}; }
             else if (b->kind == VKB_DRV && (b->bank == 0 || b->bank == 2) && sh->drv_read[b->bank]) {
-                VkBuffer ab; VkDeviceSize ao; uint8_t *d = arena(DMSH_DRV_SIZE, g_vk.props.limits.minUniformBufferOffsetAlignment, &ab, &ao);
-                if (d) { drv_fill(d, sh, st, b->bank); *o = (VkDescriptorBufferInfo){ab, ao, DMSH_DRV_SIZE}; }
+                _Alignas(16) uint8_t d[DMSH_DRV_SIZE]; drv_fill(d, sh, st, b->bank);
+                seg_put((b->bank == 2) * 6 + (st >= 0 && st < 6 ? st : 0), d, DMSH_DRV_SIZE, o);
             }
             x->pBufferInfo = o; break; }
         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
@@ -2572,7 +2588,7 @@ static void split_now_(void) {   // what is recorded so far goes to the GPU, rec
     if (g_nwb) wb_flush();
     gt_mark(vks_cb(), 'e', 0, 0, 0, "split");
     if (g_sub.tq) vkCmdWriteTimestamp2(vks_cb(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_tqp, 2 * (uint32_t)(g_sub.tq - 1) + 1);
-    subres *r = malloc(sizeof *r); *r = g_sub; memset(&g_sub, 0, sizeof g_sub); vks_post_fn(subres_done, r);
+    subres *r = malloc(sizeof *r); *r = g_sub; memset(&g_sub, 0, sizeof g_sub); g_sub_gen++; vks_post_fn(subres_done, r);
     vks_split();
     P.valid = 0; P.open = 0; P.query = -1; g_last_pipe = VK_NULL_HANDLE; g_nwb = 0; ds_forget();
     sub_open_rest();
@@ -2581,7 +2597,7 @@ void vkr_sub_begin(void) {
     if (g_nubk) { RED_ONCE(131, "ub_keep: updates pending at a submission's start (written now)"); ubk_flush(vks_cb()); }
     g_nubr = 0;   // (ubstat: the updates of earlier submissions are in the pools on the GPU's timeline already)
     g_split_t = now_ns(); g_split_ms = vkc_int("split_ms", 4);   // 4 ms: the GPU starts sooner on a long submission (co-op corridor 51.3 -> 53.0 FPS, p95 23.0 ms; 2 ms is no faster and worse at p95)
-    memset(&g_sub, 0, sizeof g_sub); g_memo_sub++;   // the texture / sampler memo starts again with each submission
+    memset(&g_sub, 0, sizeof g_sub); g_sub_gen++; g_memo_sub++;   // the texture / sampler memo starts again with each submission
     vkm_wb_drop(g_wb, g_nwb);   // (none: the last submission's end wrote them back; a plan left over would hold the write-back ring)
     P.valid = 0; P.open = 0; P.query = -1; g_last_pipe = VK_NULL_HANDLE; g_nwb = 0; g_nrtrb = 0; ds_forget();
     if (!S) S = rs_get(0);
@@ -2595,7 +2611,7 @@ void vkr_sub_end(void) {
     if (g_nwb) wb_flush();
     gt_mark(vks_cb(), 'e', 0, 0, 0, "end");
     if (g_sub.tq) vkCmdWriteTimestamp2(vks_cb(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_tqp, 2 * (uint32_t)(g_sub.tq - 1) + 1);
-    subres *r = malloc(sizeof *r); *r = g_sub; memset(&g_sub, 0, sizeof g_sub);
+    subres *r = malloc(sizeof *r); *r = g_sub; memset(&g_sub, 0, sizeof g_sub); g_sub_gen++;
     vks_post_fn(subres_done, r);
     P.valid = 0;
 }
