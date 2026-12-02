@@ -7,6 +7,7 @@
 #include "nvn_dirty.h"
 #include "dm.h"
 #include <stdatomic.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #define PROT_READ 1
@@ -60,7 +61,9 @@ static int mp(uintptr_t a, size_t len, int prot) {
 
 static mach_timebase_info_data_t g_tb;   // obtained when the first pool is registered (the fault path only multiplies and divides)
 static _Atomic int g_busy_red;
-// Wait for this page to leave BUSY. Returns 1 = it has left; 0 = waited past the limit (reported red once). Usable in a signal handler: only atomic reads, mach_absolute_time and sched_yield
+// Wait for this page to leave BUSY. Returns 1 = it has left; 0 = waited past the limit (reported red once). Usable in a signal handler: only atomic reads, mach_absolute_time,
+// sched_yield and nanosleep. After a few yields it sleeps: the thread making the page busy can sit below this one (the console's completion thread is above the
+// game's), and a yield there gives way only to its own priority or higher, so it would not run on this CPU while this one spun
 static int busy_wait(range_t *r, uintptr_t p) {
     uint64_t t0 = 0;
     for (unsigned n = 1; atomic_load(&r->state[p]) == PG_BUSY; n++) {
@@ -69,7 +72,7 @@ static int busy_wait(range_t *r, uintptr_t p) {
         if ((now - t0) * g_tb.numer / g_tb.denom > (uint64_t)BUSY_WAIT_MS * 1000000ull) {
             if (!atomic_exchange(&g_busy_red, 1)) LOG("[RED] dirty-page tracking: page %p stuck 'busy' for over %d ms (the thread changing its protection has not finished), no longer waiting", (void *)(r->base + (p << g_shift)), BUSY_WAIT_MS);
             return 0; }
-        sched_yield();
+        if (n < (8u << 10)) sched_yield(); else { struct timespec ts = {0, 20000}; nanosleep(&ts, NULL); }
     }
     return 1;
 }

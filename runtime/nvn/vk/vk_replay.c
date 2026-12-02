@@ -16,6 +16,7 @@
 #include "vk_pipe.h"
 #include "vk_hmap.h"
 #include "vk_shot.h"
+#include "plat.h"   // plat_sleep_ns (wait_event)
 #include "vk_flight.h"
 #include "nvn_timestamp.h"
 #include "clear_vert.h"
@@ -2359,7 +2360,9 @@ static void wait_event(volatile uint32_t *val, uint32_t mode, uint32_t v) {
     g_ev_cpu++;   // only the CPU can write it: what is recorded goes to the GPU first, then this thread waits
     split_now();
     uint64_t t0 = now_ns(), lim = (uint64_t)max_ms * 1000000ull;
-    while (!ev_meets(*val, mode, v) && now_ns() - t0 < lim) SwitchToThread();
+    // a few yields, then short sleeps: the writer can be a game thread below this one, and a yield on the console gives way only to its own priority
+    // or higher, so it would not run on this CPU while this thread spun (a 250 ms hitch, then the event never waited for again)
+    for (unsigned n = 0; !ev_meets(*val, mode, v) && now_ns() - t0 < lim; n++) { if (n < 64) SwitchToThread(); else plat_sleep_ns(20000); }
     uint64_t el = now_ns() - t0; g_ev_ns += el;
     if (!ev_meets(*val, mode, v)) { g_ev_late++; if (g_nnowait < 64) g_ev_nowait[g_nnowait++] = val; if (g_ev_late <= 8 || !(g_ev_late % 1000)) VKRED("a GPU wait on an event at %p (mode %u, value %u, holds %u) was not met in %d ms: going on (%llu so far)", (void *)val, mode, v, *val, max_ms, (unsigned long long)g_ev_late); }
 }
