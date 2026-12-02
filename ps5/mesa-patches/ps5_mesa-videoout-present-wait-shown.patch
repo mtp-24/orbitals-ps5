@@ -42,7 +42,7 @@
     };
     out->queue_count++;
     out->buffer[buffer].pending = true;
-@@ -1099,10 +1113,39 @@
+@@ -1099,10 +1113,40 @@
     return VK_SUCCESS;
  }
  
@@ -57,7 +57,8 @@
 -   return wsi_swapchain_wait_for_present_semaphore(wsi_chain, present_id, timeout);
 +   struct wsi_videoout_swapchain *chain = (struct wsi_videoout_swapchain *)wsi_chain;
 +   struct wsi_videoout_output *out = &videoout_output;
-+   const uint64_t deadline = timeout == UINT64_MAX ? UINT64_MAX : os_time_get_nano() + timeout;
++   const uint64_t start = os_time_get_nano();
++   const uint64_t deadline = timeout > UINT64_MAX - start ? UINT64_MAX : start + timeout;
 +   for (;;) {
 +      mtx_lock(&out->lock);
 +      if (chain->retired) {
@@ -78,7 +79,7 @@
 +         return VK_SUCCESS;
 +      if (timeout == 0 || os_time_get_nano() >= deadline)
 +         return VK_TIMEOUT;
-+      os_time_sleep(500);
++      os_time_sleep(1000);   /* a flip shows at a vblank (16.7 ms apart at 60 Hz): 1 ms is close enough, and the lock is the flip thread's too */
 +   }
  }
  
