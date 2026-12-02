@@ -138,6 +138,12 @@ are backed up in `build/orbitals-debug/codex-lowcpu-rollback`.
    worker starts; (5) write-backs, events, queries and fences land at commit, in order; (6) the debug paths (flight recorder, checkpoints,
    draw and pass logs) keep the single thread. Risk: GPU hangs or wrong pictures from a missed ordering; behind a switch, validated with
    screenshots and the scripted run before it could be a default.
+   **Built and measured (2026-12-03, branch `exp/parallel-translation`, not landed):** it runs with the pictures intact, but gains nothing
+   here. The two big submissions arrive about one translation apart (the game's render thread records the second while the first is
+   translated; game threads wait on syncs only ~3 ms a frame), so the second worker only ever gets the near-empty submissions between
+   them (3.7 a frame, 0.6 ms) and the first still translates all 4,380 draws (25.4 ms). The second replay copy costs 0.3 ms a frame even
+   with the switch off. Translation already overlaps the game's own recording; a gain needs one big submission split across workers
+   (ranges of draws, each from a state snapshot at its first record), a larger change with the same ordering rules.
 2. **Laptop — memory sync (`vkm_use` / `pool_sync`, ~28 %).** 53k uses a frame, 12-16k on the slow path, mostly ranges that
    are new every frame (ring-buffer uniforms); a bigger lookup table was measured useless. Candidate: resolve a ring
    buffer's pool window once per submission instead of per use.
