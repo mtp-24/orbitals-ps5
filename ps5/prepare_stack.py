@@ -144,12 +144,13 @@ def radv(env: dict[str, str]) -> None:
     if host_llvm.is_dir():
         env["PATH"] = os.pathsep.join([str(host_llvm), env["PATH"]])
         env["LLVM_CONFIG"] = str(host_llvm / "llvm-config")
-    # The patches go onto the pinned source only: a tree without the marker of this patch set (another set's, or none, as
+    # The patches go onto the pinned source only: a tree of another revision, or without the marker of this patch set (another set's, or none, as
     # after a run stopped while patching or a refresh that dropped it) is made again rather than read for which patches it
     # holds. A tree cannot be read that way: a changed patch neither applies nor reverses, and with -f an applied hunk
     # applies a second time by fuzz (os_time.c had its clock twice)
-    marker = src / ".applied-patches"
-    if src.is_dir() and (not marker.is_file() or marker.read_text().strip() != patch_digest()):
+    marker, revision = src / ".applied-patches", src / ".revision"
+    stale = revision.is_file() and revision.read_text().strip() != PINS["PS5_Mesa"]   # a pin moved: the tree is the old source
+    if src.is_dir() and (stale or not marker.is_file() or marker.read_text().strip() != patch_digest()):
         shutil.rmtree(src)
         shutil.rmtree(work, ignore_errors=True)
     if not (src / ".revision").is_file():

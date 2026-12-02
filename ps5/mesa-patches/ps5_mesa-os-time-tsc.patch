@@ -76,7 +76,7 @@
 +   struct timespec rel_time, kernel_time;
 +   timespec_sub_saturate(&rel_time, abs_time, &now_time);
 +   timespec_get(&kernel_time, TIME_MONOTONIC);
-+   timespec_add(&kernel_time, &kernel_time, &rel_time);
++   timespec_add_nsec(&kernel_time, &kernel_time, timespec_to_nsec(&rel_time));   /* normalises at 1e9 ns too */
 +   int rt = pthread_cond_timedwait(&cond->cond, mtx, &kernel_time);
  #else
     int rt = pthread_cond_timedwait(&cond->cond, mtx, abs_time);
