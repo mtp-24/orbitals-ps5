@@ -98,7 +98,32 @@ static void shape(const nvn_texdesc *d, VkImageType *type, VkImageViewType *vt, 
     }
 }
 
+// NXRT_VK_RT_DCC=1 (test, off by default): colour render targets declare the formats they are viewed as (their own and its sRGB / UNORM twin,
+// VkImageFormatListCreateInfo). A mutable-format image with no list has no DCC on RADV before GFX11 (radv_are_formats_dcc_compatible), and with no DCC
+// a target resting in GENERAL gets no fast clear either: every colour target of the frame was read and written uncompressed. A view in a format
+// outside the list is outside what the image allows and may read DCC-compressed data wrongly: each such pair is logged [RED] (rt_dcc_view) so a run
+// shows whether the game ever asks for one before this goes on by default
+static int rt_dcc_on(void) { static int v = -1; if (v < 0) v = vkc_int("rt_dcc", 0); return v; }
+static VkFormat srgb_twin(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB; case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB; case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return VK_FORMAT_A8B8G8R8_SRGB_PACK32; case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+static _Atomic uint64_t s_rt_dcc_images, s_rt_dcc_bad_views;
+static void rt_dcc_view(const vkt_image *im, VkFormat f) {
+    if (!im->fmt_list[0] || f == im->fmt_list[0] || f == im->fmt_list[1]) return;
+    atomic_fetch_add(&s_rt_dcc_bad_views, 1);
+    static struct { VkFormat a, b; } seen[32]; static int n; static SRWLOCK lk = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lk); int fresh = 1; for (int i = 0; i < n && fresh; i++) fresh = !(seen[i].a == im->fmt_list[0] && seen[i].b == f);
+    if (fresh && n < 32) { seen[n].a = im->fmt_list[0]; seen[n].b = f; n++; } else fresh = 0;
+    ReleaseSRWLockExclusive(&lk);
+    if (fresh) VKRED("rt_dcc: a %ux%u render target of format %d viewed as format %d, outside its format list (that view may read compressed data wrongly)", im->w, im->h, (int)im->fmt_list[0], (int)f);
+}
 static VkImageView make_view(vkt_image *im, VkFormat f, VkImageViewType vt, VkComponentMapping swz, uint32_t base_level, uint32_t nlevels, uint32_t base_layer, uint32_t nlayers, VkImageAspectFlags aspect) {
+    rt_dcc_view(im, f);
     VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, im->img, vt, f, swz, {aspect, base_level, nlevels, base_layer, nlayers}};
     // A view in a format the image's storage use does not allow (an sRGB view of an RGBA8 image that compute shaders write: VUID-VkImageViewCreateInfo-usage-02275,
     // seen in gameplay) leaves storage out of the view's usage
@@ -123,6 +148,7 @@ static size_t stage_bc(struct vkt_image *im, const uint8_t *data, size_t size, u
 // one line every 5 s of wall time (nvn_census_tick's caller): where the replay's time goes while textures stream
 uint64_t vkt_up_ns(void) { return atomic_load(&s_up_ns); }
 void vkt_log_stats(void) {
+    if (rt_dcc_on()) VKLOG("rt_dcc: %llu render targets made with a format list, %llu views outside one", (unsigned long long)atomic_load(&s_rt_dcc_images), (unsigned long long)atomic_load(&s_rt_dcc_bad_views));
     static uint64_t pu, pb, pn, pa, pat, pac; uint64_t u = atomic_load(&s_uploads) + atomic_load(&s_reuploads), b = atomic_load(&s_up_bytes), n = atomic_load(&s_up_ns), a = atomic_load(&g_alloc_ns), ac = atomic_load(&g_alloc_n);
     vka_stats_t st; vka_stats(&st);
     uint64_t bud = 0, use = 0; vk_budget(&bud, &use);
@@ -259,6 +285,11 @@ static vkt_image *image_create_(const tex_t *t, int cls, int no_bc1) {
     im->rest = (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, cf, type, fi->vk, {im->w, im->h, im->depth}, im->levels, im->layers, im->samples,
                             VK_IMAGE_TILING_OPTIMAL, u, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageFormatListCreateInfo fl = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, 1, im->fmt_list};
+    if (rt_dcc_on() && !depth && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && (cf & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {   // above
+        im->fmt_list[0] = fi->vk; im->fmt_list[1] = srgb_twin(fi->vk); fl.viewFormatCount = im->fmt_list[1] ? 2 : 1;
+        ci.pNext = &fl; atomic_fetch_add(&s_rt_dcc_images, 1);
+    }
     vkt_sparse *sp = sparse_want(t, fi, type, u, cf, im->levels, im->layers);
     im->opaque = 1;
     { static int on = -1; if (on < 0) on = vkc_int("bc1_opaque", 0);   // off: with the prefetch on, some streamed textures (MKW's trackside banners) showed noise or black (docs/HANDOFF NEWEST)

@@ -34,6 +34,7 @@ typedef struct vkt_image {
     struct vkt_sparse *sp;               // a sparse image: only the tiles the game maps have memory (vk_sparse.inc)
     uint32_t trim;                       // levels of the game's texture left out at the top (w, h, levels here are the image's): 4 GB of video memory
     struct tex_async *as;                // levels being transcoded on the workers
+    VkFormat fmt_list[2];                // rt_dcc: the formats the image declares it is viewed as (VK_FORMAT_UNDEFINED: no list, any same-size view)
     uint8_t bc1, bc1_bad, opaque;        // bc1: an opaque ASTC texture kept as BC1 (half of BC3, the same colours); bc1_bad: a level that was not opaque after all; opaque: every level seen so far was
 } vkt_image;
 
