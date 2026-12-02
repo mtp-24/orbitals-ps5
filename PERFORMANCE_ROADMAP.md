@@ -127,6 +127,17 @@ are backed up in `build/orbitals-debug/codex-lowcpu-rollback`.
    memory lookups 5.8 ms inside those. The texture memo is not the cost: 25,000 hits and 210 misses a frame, 0.3 of them for a
    registration. Deferred driver recording (`NXRT_VK_DEFER=1`) gains nothing there (24.8 vs 24.9 ms). Draws per submission: of the 8
    a frame, two carry nearly all (about 1,800 and 2,530): translating those two on two threads is the parallel path (see below).
+   **Parallel translation, the design (PS5 study 2026-12-03, not started):** two workers, each translating a whole submission, committed
+   in order. Expected at the co-op spawn view: the thread's ~25 ms becomes the larger submission's ~15 ms plus the hand-off. What it takes:
+   (1) `vk_replay.c`'s per-submission state (about 70 file-scope groups: `S`, `P`, `g_ds`, `g_sub`, `g_lset`, the memos, `g_wb`, `g_ubk`,
+   the bounce and arena lists, the statistics) moves into a context reached through the thread's `swr_tls` block (one `%fs` load on the
+   PS5; `__thread` there is a libkernel call per use); (2) `vk_submit.c` gets a recording slot per worker and assigns timeline values in
+   submission order, a worker waiting for its predecessor's commit; (3) `vk_mem.c`'s route and seen tables (today "only the replay thread")
+   go per context, the pool table stays under `g_lk`; (4) the queue state a submission starts from (`S` after the previous one) comes
+   from a state-only walk of the previous submission (binds and state records, no draws), made by the dispatching thread before the
+   worker starts; (5) write-backs, events, queries and fences land at commit, in order; (6) the debug paths (flight recorder, checkpoints,
+   draw and pass logs) keep the single thread. Risk: GPU hangs or wrong pictures from a missed ordering; behind a switch, validated with
+   screenshots and the scripted run before it could be a default.
 2. **Laptop — memory sync (`vkm_use` / `pool_sync`, ~28 %).** 53k uses a frame, 12-16k on the slow path, mostly ranges that
    are new every frame (ring-buffer uniforms); a bigger lookup table was measured useless. Candidate: resolve a ring
    buffer's pool window once per submission instead of per use.
