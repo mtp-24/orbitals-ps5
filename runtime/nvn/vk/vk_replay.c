@@ -2294,12 +2294,18 @@ uint64_t vkr_rt_kept(uint64_t *binds) { *binds = g_rt_binds; uint64_t k = g_rt_k
 // Unreal unbinds its targets after each pass (a bind of no colour target and no depth) and binds the same ones for the next light: the unbind ended
 // the pass, so rt_keep never saw two equal binds in a row (416 of co-op's 429 pass ends a frame on the Deck, NXRT_VK_RTWHY). An unbind now leaves the
 // open pass as it is and waits: a bind of the same targets keeps the pass (rt_keep's rule); anything that needs the targets (a draw, a clear) or ends the
-// pass first makes the unbind real. NXRT_VK_RT_UNBIND_KEEP=1 (gamectl set rt_unbind_keep 1) turns it on; off, every unbind ends the pass as before
+// pass first makes the unbind real. NXRT_VK_RT_UNBIND_KEEP=1 (gamectl set rt_unbind_keep 1) turns it on; off, every unbind ends the pass as before.
+// On by default on the PS5: co-op spawn view GPU 12.2 -> 10.2 ms a frame, translation 26.1 -> 25.0 ms, pictures the same as run-to-run (2026-12-03)
+#ifdef __PS5__
+#define RT_UNBIND_KEEP_DEFAULT 1
+#else
+#define RT_UNBIND_KEEP_DEFAULT 0
+#endif
 static p_set_rt g_rt_unbind; static uint64_t g_rt_unbind_kept, g_rt_unbind_real;
 static void set_rt(const p_set_rt *r);
 static void rt_unbind_apply(void) { if (!g_rt_unbound) return; g_rt_unbound = 0; g_rt_unbind_real++; g_rt_applying = 1; set_rt(&g_rt_unbind); g_rt_applying = 0; }
 static void set_rt(const p_set_rt *r) {
-    int ubk_ = vkc_int("rt_unbind_keep", 0); if (ubk_ == 2) ubk_ = (int)(g_frame_no & 1);   // 2: odd frames only (a test: neighbouring frames compared)
+    int ubk_ = vkc_int("rt_unbind_keep", RT_UNBIND_KEEP_DEFAULT); if (ubk_ == 2) ubk_ = (int)(g_frame_no & 1);   // 2: odd frames only (a test: neighbouring frames compared)
     if (r->n <= 0 && !snap(r->depth) && P.open && P.valid && !g_rt_unbound && !g_rt_applying && vkc_int("rt_keep", 1) && ubk_) {
         g_rt_unbind = *r; g_rt_unbound = 1; g_rt_unbind_kept++; return; }
     if (g_rt_unbound) { g_rt_unbound = 0;   // the bind after an unbind: the open pass's own targets keep it, other ones end it as usual
