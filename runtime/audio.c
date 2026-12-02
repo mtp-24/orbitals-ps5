@@ -233,6 +233,12 @@ void swr_audio_init(void){
       __atomic_store_n(&worker_running,0,__ATOMIC_RELEASE);
       WARN("audio: output worker could not start, using synchronous playback\n");
     } else LOG("audio: lossless output queue, adaptive smooth slowdown enabled (F1)\n");
+#if defined(__PS5__)
+    /* the audio renderer is clocked by audio_clock's 5 ms event and sceAudioOutOutput blocks per grain, so it keeps as steady a supply as a
+       mixer stream: the short reserve from the start. With 100 ms the start-up logo movie (audren, before the game opens its mixer stream)
+       played its sound about 110 ms late, held there for the whole movie (the queue sat at 107-117 ms) */
+    swr_audio_set_low_latency(1);
+#endif
   }
   atexit(audio_shutdown);
 }
