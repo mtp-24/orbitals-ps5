@@ -144,6 +144,16 @@ are backed up in `build/orbitals-debug/codex-lowcpu-rollback`.
    them (3.7 a frame, 0.6 ms) and the first still translates all 4,380 draws (25.4 ms). The second replay copy costs 0.3 ms a frame even
    with the switch off. Translation already overlaps the game's own recording; a gain needs one big submission split across workers
    (ranges of draws, each from a state snapshot at its first record), a larger change with the same ordering rules.
+   **Split submissions, landed (2026-12-03, `NXRT_VK_PARALLEL=1 NXRT_VK_SPLIT=1`, off by default):** a submission of 1,200 draws or more
+   is cut at a target bind near half its draws; worker 1 walks the first half's state and translates the rest. Old PS5, co-op spawn view,
+   1080p: the translation thread 24.6 -> 16.3 ms, worker 2 ~9 ms alongside, 0 repeated frames in every window; 1800p scene with DCC:
+   30 fps, 0-1 repeated frames a window (11-17 without). Nine review rounds (uploads into the first half's buffer, one occlusion sum,
+   no cut at events, conditions or repeated binds). Off, it costs ~0.8 ms a frame.
+   **PS5 GPU at 4K output (2026-12-03):** bandwidth probe 376 GB/s written / 372 GB/s copied (the memory type is fine); render passes
+   17.2 ms at a 2880x1620 scene and 20.1 ms at 3200x1800 (linear in pixels, no cliff); DCC on colour targets (`rt_dcc`, now on) takes
+   3200x1800 to 16.2 ms of passes and the GPU to 17.5-19 ms a frame: the game's 1800p default holds 30 fps (was 24-25).
+   **60 fps on the PS5 (2026-12-03, `ue_fps=60`, 1080p, split on):** 38-41 fps. Translation 11-16 ms and the GPU fit 16.7 ms; the
+   frame's median is 25 ms: the game's own recompiled code (game and render threads) is the limit. Next: profile it (`profile=1`).
 2. **Laptop — memory sync (`vkm_use` / `pool_sync`, ~28 %).** 53k uses a frame, 12-16k on the slow path, mostly ranges that
    are new every frame (ring-buffer uniforms); a bigger lookup table was measured useless. Candidate: resolve a ring
    buffer's pool window once per submission instead of per use.
