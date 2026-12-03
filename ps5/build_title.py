@@ -131,7 +131,8 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
     # on the console (more instructions and memory operands in the hottest functions, its docs/ps5/roadmap.md)
     # The module keeps its own swr_interp_entry, as it does as a separate code module on the other systems (the runtime
     # has one too, main.c); linked into one image, the module's is renamed
-    lift = ["-std=gnu17", *COMMON, "-O1", "-fwrapv", "-w", f"-I{RT}", "-foptimize-sibling-calls",
+    # PS5_LIFT_OPT=-O2 (or another level) builds the lifted code at that level instead, for an A/B on the console
+    lift = ["-std=gnu17", *COMMON, os.environ.get("PS5_LIFT_OPT", "-O1"), "-fwrapv", "-w", f"-I{RT}", "-foptimize-sibling-calls",
             "-fno-semantic-interposition", "-fvisibility=hidden", "-Dswr_interp_entry=swr_module_interp_entry"]
     ninja = []
     for name, compiler, flags in (("rt", "prospero-clang", rt), ("nvn_c", "prospero-clang", nvn_c),
