@@ -134,7 +134,7 @@ static void write_window(u64 seconds){
     u64 pcs=t->game+t->runtime+t->wait+t->other;
     fprintf(f,"  thread %llu %s:\n",(unsigned long long)t->id,t->name); top(f,t->fn,64,pcs,8,"    %6.2f%%  %llx\n");
     fprintf(f,"   its runtime (offset + 1, %% of its samples):\n"); top_cut(f,t->rt,256,pcs,80,1000,"    %6.2f%%  +%llx\n"); }
-  fprintf(f,"\nblocked time of the threads that run at least 20 %% (of their ticks; wait kind 1 objects 2 mutex 3 condvar 4 address, the SVC, "
+  fprintf(f,"\nblocked time of the threads that run at least 20 %% (of their ticks; wait kind 0 SleepThread 1 objects 2 mutex 3 condvar 4 address, the SVC, "
             "the game's return address):\n");
   for(int i=0;i<THREADS;i++){ ThreadCount* t=&g_tc[i]; if(!t->ticks || t->running*5<t->ticks || !t->blocked) continue;
     fprintf(f,"  thread %llu %s: blocked %.0f%%\n",(unsigned long long)t->id,t->name,100.0*t->blocked/t->ticks);
@@ -156,6 +156,7 @@ static void* prof_thread(void* arg){
       ThreadCount* tc=&g_tc[i];
       if(!tc->ticks){ tc->id=t->id; snprintf(tc->name,sizeof tc->name,"%s",t->name); }
       tc->ticks++;
+      if(!t->wait_kind && t->svc_now==0x0B){ u64 lr=t->svc_lr; count(tc->blk,64,(0x0Bull<<48)|(lr&0xFFFFFFFFFFFFull)); tc->blocked++; }   /* SleepThread: no wait kind (it still counts as running, as before), listed as kind 0 svc 0x0b */
       if(t->wait_kind){ u32 svc=t->svc_now; u64 lr=t->svc_lr; tc->blocked++;
         count(tc->blk,64,((u64)(t->wait_kind&0xFF)<<56)|((u64)(svc&0xFF)<<48)|(lr&0xFFFFFFFFFFFFull)); continue; }
       tc->running++;

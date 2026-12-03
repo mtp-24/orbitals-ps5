@@ -788,7 +788,7 @@ static NVNsyncWaitResult sync_wait_(const NVNsync *s, uint64_t timeout) {
         TRS1("nvnSyncWait (translation)");
         kind = nvn_sync_kind(o);
     }
-    if (!kind) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    if (!kind) { uint64_t tr = now_ns() - tr0; if (tr > 20000) atomic_fetch_add(&g_sync_tr_ns, tr); return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }
     int (*w)(uint64_t, uint64_t) = kind == 2 ? gfx_wait_acq : gfx_wait;
     uint64_t queued_value = nvn_sync_value(o), fv = queued_value;
     int resolved = aq_resolve(&fv, timeout);   // a queued submission's fence: its translation first

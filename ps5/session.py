@@ -1,10 +1,10 @@
 """A whole benchmark session on the console, hands off: deploy once, then one bench run per setting, each run's log and profile windows
 downloaded before the next start, and the console's Orbitals.ini and Orbitals.env put back as they were at the end (also after a failure).
 
-  session.py NAME [--no-deploy] [--eboot PATH] [--ini KEY=VAL ...] RUN [RUN ...]
+  session.py NAME [--no-deploy] [--eboot PATH] [--ini KEY=VAL,KEY=VAL] RUN [RUN ...]
   RUN: LABEL or LABEL:KEY=VAL,KEY=VAL  (Orbitals.env lines for that run, beside the driver's own, as bench.py env writes them)
 
-  session.py acq --ini display_resolution=0 scene_resolution=0 ue_fps=60 profile=1 \\
+  session.py acq --ini display_resolution=0,scene_resolution=0,ue_fps=60,profile=1 \\
       off:NXRT_VK_PARALLEL=1,NXRT_VK_SPLIT=1 on:NXRT_VK_PARALLEL=1,NXRT_VK_SPLIT=1,NXRT_NVN_LATE_NOW=1
 
 Goes over FTP and the relay (as bench.py --ftp). Writes build/ps5/runs/NAME/: console-before/ (the ini and env it found), and per run
@@ -39,7 +39,8 @@ def restart(c):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('name'); ap.add_argument('runs', nargs='+')
-    ap.add_argument('--ini', nargs='*', default=[]); ap.add_argument('--no-deploy', action='store_true')
+    ap.add_argument('--ini', default='', help='KEY=VAL,KEY=VAL set in the console\'s Orbitals.ini for the session')
+    ap.add_argument('--no-deploy', action='store_true')
     ap.add_argument('--eboot', default=str(drive.ROOT / 'build/ps5/title/dist/PPSA99300/eboot.bin'))
     ap.add_argument('--console', default=None)
     a = ap.parse_args()
@@ -50,11 +51,15 @@ def main():
     out = drive.ROOT / 'build/ps5/runs' / a.name
     c = drive.connect(a.console, True)
     before = out / 'console-before'; before.mkdir(parents=True, exist_ok=True)
-    saved = {n: c.read(f'{drive.DIR}/{n}', 0, 1 << 20) for n in ('Orbitals.ini', 'Orbitals.env')}
+    saved = {}
+    for n in ('Orbitals.ini', 'Orbitals.env'):   # whole and present, or nothing is changed: the restore writes back exactly these bytes
+        st = c.stat(f'{drive.DIR}/{n}'); b = c.read(f'{drive.DIR}/{n}', 0, 1 << 20)
+        if not st or not st.get('size') or len(b) != st['size']: sys.exit(f'{n}: could not read the console\'s copy whole ({len(b)} of {st and st.get("size")} bytes); nothing was changed')
+        saved[n] = b
     for n, b in saved.items(): (before / n).write_bytes(b)
     print(f'saved the console\'s Orbitals.ini ({len(saved["Orbitals.ini"])} bytes) and Orbitals.env in {before}', flush=True)
     try:
-        if a.ini: bench.set_ini(c, a.ini)
+        if a.ini: bench.set_ini(c, [kv for kv in a.ini.split(',') if kv])
         for i, (label, env) in enumerate(runs):
             print(f'\n== {label}: env {env or "(the driver\'s lines only)"}', flush=True)
             c.write(f'{drive.DIR}/Orbitals.env', '\n'.join(bench.BASE + env) + '\n')
@@ -62,11 +67,14 @@ def main():
             if i == 0 and not a.no_deploy: bench.deploy(c, a.eboot)
             else: restart(c)
             d = out / label; d.mkdir(parents=True, exist_ok=True)
-            with open(d / 'bench.txt', 'w') as fh, contextlib.redirect_stdout(Tee(sys.__stdout__, fh)):
-                bench.run(c, label, 'title')
+            try:
+                with open(d / 'bench.txt', 'w') as fh, contextlib.redirect_stdout(Tee(sys.__stdout__, fh)):
+                    bench.run(c, label, 'title')
+            finally:   # the title stopped before listing: its windows stop coming, so none lands in the next run's folder; a failed run's log kept too
+                print('stop:', drive.relay(c, 'stop').get('ok'), flush=True)
+                c.download(drive.LOG, d)
             new = [n for n, when in listing(c).items() if old.get(n) != when]
             for n in sorted(new): c.download(f'{drive.DIR}/{n}', d)
-            c.download(drive.LOG, d)
             print(f'{label}: {len(new)} profile windows and the log in {d}', flush=True)
     finally:
         for n, b in saved.items(): c.write(f'{drive.DIR}/{n}', b)   # the bytes as read
