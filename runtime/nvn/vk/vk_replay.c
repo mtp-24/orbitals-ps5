@@ -2788,8 +2788,8 @@ void vkr_frame(uint64_t frame) {
     vkr_counts_t c; vkr_counts(&c);
     vkr_stats_t s = g_st;
 #if VKR_INSTANCE == 0
-    { int vkr_parallel_ready(void); void vkr1_counts(vkr_counts_t *); void vkr1_stats(vkr_stats_t *);
-      if (vkr_parallel_ready()) {   // every field of both is a count
+    { int vkr_parallel_started(void); void vkr1_counts(vkr_counts_t *); void vkr1_stats(vkr_stats_t *);
+      if (vkr_parallel_started()) {   // every field of both is a count; started, not ready: copy 1's counts never leave the sums (no deltas below zero)
           vkr_counts_t c1; vkr1_counts(&c1); vkr_stats_t s1; vkr1_stats(&s1);
           for (size_t i = 0; i < sizeof c / sizeof(uint64_t); i++) ((uint64_t *)&c)[i] += ((const uint64_t *)&c1)[i];
           for (size_t i = 0; i < sizeof s / sizeof(uint64_t); i++) ((uint64_t *)&s)[i] += ((const uint64_t *)&s1)[i]; } }

@@ -1775,7 +1775,10 @@ uint64_t nxrt_nvn_display(uint64_t now, int interval, int idx, unsigned *skipped
         if (vsync_at(k) < now) k++;
         if (k > earliest) {
             *skipped = (unsigned)(k - earliest);
-            if (late_now()) { k = earliest; g_vs_t0 = now - k * 1000000000ull / 60; }   // the grid moves: this present's vsync is now
+            if (late_now()) {   // the grid moves: this present's vsync is now. Skipped: the whole vsync periods it was late by (a frame of 17 ms: 0)
+                *skipped = (unsigned)((now - vsync_at(earliest)) * 60 / 1000000000ull);
+                k = earliest; g_vs_t0 = now - k * 1000000000ull / 60;
+            }
         } else k = earliest;
     }
     g_vs_k = k;
@@ -1839,7 +1842,7 @@ static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double que
         "shown %.1f ms after the present; acquire waited %.1f ms in all; submit+present %.2f ms a frame", (unsigned long long)n, (STAT_N - 1) / (secs > 0 ? secs : 1), v[STAT_N / 2], v[STAT_N * 95 / 100],
         v[STAT_N * 99 / 100], v[STAT_N - 1], (unsigned long long)(g_vs_skipped - g_st_skip0), queued_ms, (atomic_load(&g_acq_wait_ns) - g_st_wait0) / 1e6,
         (atomic_load(&g_nvn_ns) - g_st_nvn0) / 1e6 / STAT_N);
-    LOG("[nvn] acquire waits up to frame %llu: %.2f ms a frame for the vsync grid, %.2f for the texture's queued present to be translated, %.2f for its present on the backend",
+    LOG("[nvn] acquire waits up to frame %llu: %.2f ms a frame for the vsync grid (or the display link, when one drives the frames), %.2f for the texture's queued present to be translated, %.2f for its present on the backend",
         (unsigned long long)n, (atomic_load(&g_acq_grid_ns) - g_st_grid0) / 1e6 / STAT_N, (atomic_load(&g_acq_queued_ns) - g_st_queued0) / 1e6 / STAT_N,
         (atomic_load(&g_acq_backend_ns) - g_st_backend0) / 1e6 / STAT_N);
     { double r = tsc_per_ns(); if (r > 0) LOG("[nvn] submit CPU time up to frame %llu: %.2f ms a frame on the submitting thread (the rest of submit's time waited); game threads blocked in SyncWait %.2f ms a frame",

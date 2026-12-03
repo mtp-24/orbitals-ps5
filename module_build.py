@@ -15,7 +15,7 @@ RUNTIME_MARKER = "Orbitals runtime contract v1:"
 MODULE_MARKER = "Orbitals module contract v1:"
 FINGERPRINT_MARKER = "Orbitals code fingerprint v1:"
 CONTRACT_FILES = ("a64.py", "codegen.py", "nxloader.py", "runtime/cpu.h",
-                  "runtime/cpu_helpers.c", "runtime/module_abi.h",
+                  "runtime/cpu_helpers.c", "runtime/fp_est_tables.h", "runtime/module_abi.h",
                   "runtime/orbitals_buttons.c", "runtime/orbitals_buttons_internal.h", "runtime/orbitals_input.c")
 RUNTIME_INTERFACE = {"runtime/main.c": 2, "runtime/orbitals_settings.c": 2}
 

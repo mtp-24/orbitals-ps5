@@ -33,6 +33,7 @@ int vkr_init(void) {
     return 0;
 }
 int vkr_parallel_ready(void) { return g_two; }
+int vkr_parallel_started(void) { return g_up; }   // copy 1 started at some point (its counts stay in the sums after g_two drops)
 void vkr_shutdown(void) { if (g_two) vkr1_shutdown(); vkr0_shutdown(); }
 void vkr_sub_begin(void) { if (mine()) vkr1_sub_begin(); else vkr0_sub_begin(); }
 void vkr_exec(const uint8_t *handle) { if (mine()) vkr1_exec(handle); else vkr0_exec(handle); }
