@@ -1287,6 +1287,35 @@ def fp_2misc(w, Q, U, size, op, rn, rd):
     return s + tail + 'c->v[%d]=r; }' % rd
 
 
+def fast_simd_scalar_fp(w):
+    """scalar floating point forms swr_simd decoded at run time: Unreal 5's double maths (FRSQRTE + FRSQRTS Newton steps, FADDP, SCVTF /
+    UCVTF, FABD, FCVTxS / FCVTxU; in Orbitals' build ~18,000 of the 26,000 most common swr_simd call sites). One lane with swr_simd's own lane
+    functions, as the vector templates (fp_2misc, the FRECPS / FRSQRTS / FABD / FMULX case of fast_simd) do it, the rest of the register zeroed
+    as simd_3same, simd_2misc and swr_simd's scalar pairwise case leave it"""
+    U = (w >> 29) & 1; size = (w >> 22) & 3; sz = size & 1; hi = size >> 1
+    rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+    T, I, W = ('df', 'd', '64') if sz else ('f', 's', '32')
+    z = 'r.d[0]=0; r.d[1]=0; '
+    if (w & 0xDF200400) == 0x5E200400:   # scalar three same: FABD, FMULX, FRECPS, FRSQRTS (simd_3same's scalar sels 8-11)
+        sel = {(1, 1, 0x1A): 8, (0, 0, 0x1B): 9, (0, 0, 0x1F): 10, (0, 1, 0x1F): 11}.get((U, hi, (w >> 11) & 31))
+        if sel is None: return None
+        return '{ V128 a=c->v[%d], b=c->v[%d], r; %sr.%s[0]=swr_fop2_%s(%d,a.%s[0],b.%s[0]); c->v[%d]=r; }' % (rn, rm, z, T, W, sel, T, T, rd)
+    if (w & 0xDF3E0C00) == 0x5E200800:   # scalar two-register misc: FCVT{N,M,A,P,Z}{S,U}, SCVTF, UCVTF, FRECPE / FRSQRTE (double)
+        op = (w >> 12) & 31; k = (U << 6) | (hi << 5) | op
+        if k in (0x1A, 0x3A, 0x1B, 0x3B, 0x1C, 0x5A, 0x7A, 0x5B, 0x7B, 0x5C):
+            rmode = 4 if op == 0x1C else ((1 if hi else 0) if op == 0x1A else (3 if hi else 2))
+            e = 'r.%s[0]=swr_fcvt_%s(a.%s[0],%d,%d); ' % (I, W, T, rmode, U)
+        elif k == 0x1D: e = 'r.df[0]=(f64)(i64)a.d[0]; ' if sz else 'r.f[0]=(f32)(i32)a.s[0]; '   # SCVTF
+        elif k == 0x5D: e = 'r.df[0]=(f64)a.d[0]; ' if sz else 'r.f[0]=(f32)a.s[0]; '             # UCVTF
+        elif k == 0x3D and sz: e = 'r.df[0]=fp_recpe64(a.df[0]); '                                   # FRECPE
+        elif k == 0x7D and sz: e = 'r.df[0]=fp_rsqrte64(a.df[0]); '                                  # FRSQRTE
+        else: return None
+        return '{ V128 a=c->v[%d], r; %s%sc->v[%d]=r; }' % (rn, z, e, rd)
+    if (w & 0xFFFFFC00) == 0x7E70D800:   # FADDP Dd, Vn.2D: swr_simd's scalar pairwise sum
+        return '{ V128 a=c->v[%d], r; r.df[0]=a.df[0]+a.df[1]; r.d[1]=0; c->v[%d]=r; }' % (rn, rd)
+    return None
+
+
 def fast_simd(g):
     """inline templates for the most used AdvSIMD instructions (static mode only)"""
     f = fast_simd_int(g)
@@ -1482,6 +1511,9 @@ def _(g):
         while not (imm5 >> size) & 1: size += 1
         eb = 8 << size; idx = imm5 >> (size + 1)
         return '{ u64 e_=c->v[%d].%s[%d]; c->v[%d].d[0]=e_; c->v[%d].d[1]=0; }' % ((w >> 5) & 31, _UT[eb], idx, w & 31, w & 31)
+    if g.static and _NO_INLINE_SIMD not in ('1', 'float'):   # scalar floating point (the scalar forms decode here, not in SIMD_DP)
+        f = fast_simd_scalar_fp(w)
+        if f: return f
     return simd_fallback(g)
 
 

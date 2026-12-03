@@ -94,6 +94,15 @@ def fam_f2misc():
     return (Q << 30) | (U << 29) | 0x0E200800 | (size << 22) | (op << 12) | (r5() << 5) | r5()
 
 
+def fam_fscalar():
+    # scalar floating point (a64.fast_simd_scalar_fp): three same (FABD/FMULX/FRECPS/FRSQRTS and others), two-register misc
+    # (FCVTxx, SCVTF/UCVTF, FRECPE/FRSQRTE, FRINT, FCM* #0), and FADDP Dd, Vn.2D
+    U = random.randrange(2); size = random.randrange(4); k = random.randrange(3)
+    if k == 0: return (U << 29) | 0x5E200400 | (size << 22) | (r5() << 16) | (random.choice([0x18, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F]) << 11) | (r5() << 5) | r5()
+    if k == 1: return (U << 29) | 0x5E200800 | (size << 22) | (random.choice([0x0C, 0x0D, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D]) << 12) | (r5() << 5) | r5()
+    return 0x7E70D800 | (r5() << 5) | r5()
+
+
 def fam_felem():
     # FMLA / FMLS / FMUL / FMULX by element (vector), single and double lanes
     Q = random.randrange(2); U = random.randrange(2); dbl = random.randrange(2); op = random.choice([1, 5, 9])
@@ -160,7 +169,7 @@ def fam_misc3():
 
 
 FZ = len(sys.argv) > 4 and sys.argv[4] == 'fz'   # flush to zero, as the game sets FPCR.FZ in gameplay (MXCSR FTZ+DAZ)
-fams = [fam_perm, fam_ext, fam_2misc, fam_3same, fam_ld1, fam_shimm, fam_3diff, fam_narrow, fam_3int, fam_f3same, fam_felem, fam_ld1lane, fam_movi, fam_ielem, fam_addlp, fam_bsel, fam_misc3, fam_f2misc]
+fams = [fam_perm, fam_ext, fam_2misc, fam_3same, fam_ld1, fam_shimm, fam_3diff, fam_narrow, fam_3int, fam_f3same, fam_felem, fam_ld1lane, fam_movi, fam_ielem, fam_addlp, fam_bsel, fam_misc3, fam_f2misc, fam_fscalar]
 cases = []
 # Cover both widths and both signs of the packed float accumulate, including accumulator/source aliasing.
 for q in range(2):
