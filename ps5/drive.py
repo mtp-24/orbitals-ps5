@@ -12,10 +12,15 @@ ps5upload engine's local API (it must be running on this computer, linked to the
   drive.py hints                 the console's Orbitals.hints (the game code it had to interpret) added to build/ps5/gen/Orbitals.hints,
                                  which build_title.py's generation lifts: run it after a play session, then build again
 
+  drive.py launch | stop | status  the title through the relay (FTP mode; with the engine, use the PS5Upload app or its tools)
+
 Start the title first (the title must have been started after `setup`). Screenshots land in build/ps5/drive/. --console picks the console
 ($PS5_CONSOLE when not given); $PS5UPLOAD_PORT the engine's port (default 19113).
+
+FTP mode (--ftp, or $ORBITALS_FTP=1): for a computer with no PS5Upload engine. Files go over the console's FTP server (ftpsrv, port 2121,
+started from Payload Manager), and launch / stop / status go through the relay a computer with PS5Upload runs (ps5/relay/orbitals_relay.py).
 """
-import argparse, base64, json, os, re, struct, sys, time, urllib.error, urllib.request, zlib
+import argparse, base64, ftplib, io, json, os, re, struct, sys, time, urllib.error, urllib.request, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -85,6 +90,107 @@ class Console:
         st = self.stat(LOG)
         size = st['size'] if st else 0
         return self.read(LOG, max(0, size - n), n).decode('utf-8', 'replace')
+
+
+class FtpConsole:
+    """The same file calls as Console over the console's FTP server (ftpsrv v0.22: no NLST, DELE answers 226, so LIST and sendcmd)"""
+    def __init__(self, addr, port=2121):
+        self.addr, self.port, self.f = addr, port, None
+
+    def ftp(self):
+        if self.f:
+            try:
+                self.f.voidcmd('NOOP'); return self.f
+            except (OSError, EOFError, ftplib.Error):
+                self.f = None
+        f = ftplib.FTP(); f.connect(self.addr, self.port, timeout=30); f.login(); f.set_pasv(True); self.f = f
+        return f
+
+    def write(self, path, text):
+        """the whole file at once: written beside it and renamed, so the title never reads half of it"""
+        f = self.ftp(); tmp = path + '.part'
+        f.storbinary(f'STOR {tmp}', io.BytesIO(text.encode() if isinstance(text, str) else text))
+        try:
+            f.sendcmd(f'RNFR {tmp}'); f.sendcmd(f'RNTO {path}')
+        except ftplib.error_perm:   # no rename on this server: written in place
+            f.storbinary(f'STOR {path}', io.BytesIO(text.encode() if isinstance(text, str) else text)); self.delete(tmp)
+
+    def stat(self, path):
+        f = self.ftp()
+        try:
+            return {'size': int(f.sendcmd(f'SIZE {path}').split()[-1])}
+        except (ftplib.error_perm, ValueError):
+            pass
+        d, _, name = path.rpartition('/'); lines = []
+        try:
+            f.retrlines(f'LIST {d or "/"}', lines.append)
+        except ftplib.error_perm:
+            return None
+        for ln in lines:
+            p = ln.split(None, 8)
+            if len(p) == 9 and p[8] == name and not ln.startswith('d'):
+                return {'size': int(p[4])}
+        return None
+
+    def read(self, path, offset=0, size=262144):
+        f = self.ftp(); buf = bytearray()
+        try:
+            conn = f.transfercmd(f'RETR {path}', rest=offset or None)
+        except ftplib.error_perm:
+            return b''
+        with conn:
+            while len(buf) < size:
+                b = conn.recv(min(65536, size - len(buf)))
+                if not b: break
+                buf += b
+        try:
+            f.voidresp()
+        except (ftplib.Error, OSError, EOFError):
+            self.f = None   # cut short: a new session next time
+        return bytes(buf)
+
+    def download(self, path, dest):
+        dest.mkdir(parents=True, exist_ok=True); out = dest / Path(path).name
+        with open(out, 'wb') as fh:
+            self.ftp().retrbinary(f'RETR {path}', fh.write)
+        return out
+
+    def delete(self, path):
+        try:
+            r = self.ftp().sendcmd(f'DELE {path}')
+            if r[:3] not in ('200', '226', '250'): raise ftplib.error_reply(r)
+        except ftplib.error_perm:
+            pass
+
+    def log_tail(self, n=200000):
+        st = self.stat(LOG); size = st['size'] if st else 0
+        return self.read(LOG, max(0, size - n), n).decode('utf-8', 'replace')
+
+
+TITLE = 'PPSA99300'
+RELAY = f'/data/homebrew/{TITLE}/relay'
+
+
+def relay(c, cmd, timeout=120):
+    """launch / stop / status / klog through the relay (ps5/relay/orbitals_relay.py on the computer with PS5Upload); its answer as a dict"""
+    name = f'{int(time.time() * 1000)}-{cmd.split()[0]}'
+    c.write(f'{RELAY}/{name}.req', cmd + '\n')
+    for _ in range(int(timeout / 0.5)):
+        st = c.stat(f'{RELAY}/{name}.out')
+        if st and st.get('size'):
+            time.sleep(0.3); out = json.loads(c.read(f'{RELAY}/{name}.out', 0, 4 << 20).decode() or '{}'); c.delete(f'{RELAY}/{name}.out')
+            return out
+        time.sleep(0.5)
+    hb = c.read(f'{RELAY}/heartbeat.json', 0, 4096)
+    sys.exit(f'the relay did not answer {cmd!r} in {timeout} s (heartbeat: {hb.decode(errors="replace") or "none"}): is orbitals_relay.py running on the PS5Upload computer?')
+
+
+def connect(addr=None, ftp=None):
+    """the console as the driver reaches it: the PS5Upload engine on this computer, or FTP (--ftp / $ORBITALS_FTP=1)"""
+    addr = addr or os.environ.get('PS5_CONSOLE') or os.environ.get('ORBITALS_CONSOLE') or '192.168.68.103'
+    if ftp if ftp is not None else os.environ.get('ORBITALS_FTP') == '1':
+        return FtpConsole(addr, int(os.environ.get('ORBITALS_FTP_PORT', '2121')))
+    return Console(addr, int(os.environ.get('PS5UPLOAD_PORT', '19113')))
 
 
 def step(c, name, p1, p2=''):
@@ -369,14 +475,13 @@ def hints(c):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--console', default=os.environ.get('PS5_CONSOLE'), help='the console\'s address (default $PS5_CONSOLE)')
-    ap.add_argument('what', choices=['setup', 'coop', 'step', 'shot', 'measure', 'learn', 'which', 'hints'])
+    ap.add_argument('what', choices=['setup', 'coop', 'step', 'shot', 'measure', 'learn', 'which', 'hints', 'launch', 'stop', 'status'])
+    ap.add_argument('--ftp', action='store_true', default=None, help='the console over FTP and the relay ($ORBITALS_FTP=1)')
     ap.add_argument('args', nargs='*')
     ap.add_argument('--measure', type=int, default=60)
     ap.add_argument('--from', dest='start', default='title', help='the route\'s first screen (coop)')
     a = ap.parse_args()
-    if not a.console:
-        sys.exit('name the console: --console ADDRESS or $PS5_CONSOLE')
-    c = Console(a.console, int(os.environ.get('PS5UPLOAD_PORT', '19113')))
+    c = connect(a.console, a.ftp)
     if a.what == 'setup': setup(c)
     elif a.what == 'coop': sys.exit(0 if coop(c, a.measure, a.start) else 1)
     elif a.what == 'step': step(c, a.args[0], a.args[1] if len(a.args) > 1 else '', a.args[2] if len(a.args) > 2 else '')
@@ -387,6 +492,7 @@ def main():
     elif a.what == 'which': print(which(a.args[0], refs()))
     elif a.what == 'hints': hints(c)
     elif a.what == 'measure': measure(c, int(a.args[0]) if a.args else 60, move='still' not in a.args)
+    elif a.what in ('launch', 'stop', 'status'): print(json.dumps(relay(c, a.what), indent=1))
 
 
 if __name__ == '__main__':
