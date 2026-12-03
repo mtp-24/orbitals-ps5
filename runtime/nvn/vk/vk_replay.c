@@ -2588,13 +2588,15 @@ void vkr_exec(const uint8_t *handle) {
     uint64_t budget = 1u << 24;
     const uint8_t *scan = g_shader_wait_ms > 0 ? handle : NULL;
 #ifdef _WIN32
-    ULONG64 c0 = 0, c1 = 0; QueryThreadCycleTime(GetCurrentThread(), &c0); uint64_t w0 = now_ns();
+    ULONG64 c0 = 0, c1 = 0; QueryThreadCycleTime(GetCurrentThread(), &c0);
 #endif
+    uint64_t w0 = now_ns();   // elsewhere (the PS5) the walk's wall time only: now_ns reads the TSC there, a thread CPU clock is a system call per walk
     PH0(); walk(handle, 0, &budget, &scan); PH1(PH_EXEC);
     if (g_stop_at) { g_stop_at = NULL; RED_ONCE(133, "parallel translation: a split point the walk never reached (the list was replayed to its end)"); }
 #ifdef _WIN32
-    QueryThreadCycleTime(GetCurrentThread(), &c1); g_exec_cyc += c1 - c0; g_exec_ns += now_ns() - w0;
+    QueryThreadCycleTime(GetCurrentThread(), &c1); g_exec_cyc += c1 - c0;
 #endif
+    g_exec_ns += now_ns() - w0;
 }
 
 // ---------- Submissions, queues ----------
@@ -2713,7 +2715,7 @@ void vkr_frame(uint64_t frame) {
     g_dl_frame = frame;
     g_raster_probe = vkc_int("raster_probe", 0);
     { void vkc_rdoc_frame(uint64_t); vkc_rdoc_frame(frame); }   // NXRT_VK_RDOC_AT: a RenderDoc capture of the frame after that present
-    slow_frame(frame);
+    if (VKR_INSTANCE == 0) slow_frame(frame);   // its counters are global: one line a slow frame, not one per copy
     rawdump_frame(frame);
     vkv_frame(frame);
     vkw_frame(frame);

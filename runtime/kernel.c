@@ -899,7 +899,9 @@ void swr_svc(CPU* c, u32 imm){
   if(tw<0){ const char* e=getenv("SWR_TRACE_WAITS"); tw=0; if(e && sscanf(e,"%lf-%lf",&tw0,&tw1)==2){ tw=1; tw_base=plat_ns(); } }
   int timed= tw && (imm==0x0B || imm==0x18 || imm==0x1C || imm==0x34);
   u64 tw_t0= timed? plat_ns() : 0; u64 lr0=c->x[30];
+  KThread* st=kthread_cur(); if(st){ st->svc_lr=lr0; st->svc_now=imm; }
   swr_svc_(c,imm);
+  if(st) st->svc_now=0;
   if(timed){ u64 now=plat_ns(), d=now-tw_t0; double s=(now-tw_base)/1e9;
     if(d>=50000000ull && s>=tw0 && s<=tw1){ KThread* tt=kthread_cur();
       i64 to= imm==0x0B? (i64)a0 : (i64)a3;

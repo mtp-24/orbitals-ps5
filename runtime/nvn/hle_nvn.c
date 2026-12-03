@@ -731,6 +731,7 @@ extern volatile int g_swr_trace_on; unsigned long long swr_trace_ts(void); void 
 #define TRS0() unsigned long long trs0_ = g_swr_trace_on ? swr_trace_ts() : 0
 #define TRS1(name) do { if (trs0_) swr_trace_span(name, trs0_); } while (0)
 static _Atomic uint64_t g_sync_ns;   // time game threads spent blocked in nvnSyncWait (waiting for the GPU), in the frame statistics
+static _Atomic uint64_t g_sync_tr_ns;   // ... and before that, waiting for the translation of the submission that owns the fence (aq_translate_sync, aq_resolve)
 // SWR_TRACE_SYNC=N[:first_present|trace]: logs up to N sync calls from a chosen present or within SWR_TRACE.
 static _Atomic long g_trs_left = -1;
 static _Atomic long g_trs_first;
@@ -780,6 +781,7 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
 static NVNsyncWaitResult sync_wait_(const NVNsync *s, uint64_t timeout) {
     sync_t *o = (sync_t *)s;
     uint32_t kind = nvn_sync_kind(o);
+    uint64_t tr0 = now_ns();
     if (!kind && timeout) {
         TRS0();
         aq_translate_sync(o, timeout);   // a command buffer still queued for translation can own this fence
@@ -789,7 +791,9 @@ static NVNsyncWaitResult sync_wait_(const NVNsync *s, uint64_t timeout) {
     if (!kind) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     int (*w)(uint64_t, uint64_t) = kind == 2 ? gfx_wait_acq : gfx_wait;
     uint64_t queued_value = nvn_sync_value(o), fv = queued_value;
-    if (!aq_resolve(&fv, timeout)) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;   // a queued submission's fence: its translation first
+    int resolved = aq_resolve(&fv, timeout);   // a queued submission's fence: its translation first
+    { uint64_t tr = now_ns() - tr0; if (tr > 20000) atomic_fetch_add(&g_sync_tr_ns, tr); }   // past 20 us: a wait, not the call's own cost
+    if (!resolved) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     if (fv != queued_value)
         __atomic_compare_exchange_n(&o->fence, &queued_value, fv, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     int ready;
@@ -1830,12 +1834,12 @@ NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow
 }
 // ---------- Frame statistics: frame time and work every 300 frames, and the NVN calls of a frame (nxnative's "[nvn] frame N" lines, counted by the registry) ----------
 enum { STAT_N = 300 };
-static double g_st_int[STAT_N]; static int g_st_n; static uint64_t g_st_grid0, g_st_queued0, g_st_backend0;
+static double g_st_int[STAT_N]; static int g_st_n; static uint64_t g_st_grid0, g_st_queued0, g_st_backend0, g_st_sync_tr0;
 static uint64_t g_st_t0, g_st_skip0, g_st_wait0, g_st_nvn0, g_st_cyc0, g_st_sync0;
 static int dcmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double queued_ms) {
     if (!g_st_n) { g_st_t0 = now; g_st_skip0 = g_vs_skipped; g_st_wait0 = atomic_load(&g_acq_wait_ns);
-                  g_st_grid0 = atomic_load(&g_acq_grid_ns); g_st_queued0 = atomic_load(&g_acq_queued_ns); g_st_backend0 = atomic_load(&g_acq_backend_ns); g_st_nvn0 = atomic_load(&g_nvn_ns); g_st_cyc0 = atomic_load(&g_nvn_cyc); g_st_sync0 = atomic_load(&g_sync_ns); tsc_per_ns(); }
+                  g_st_grid0 = atomic_load(&g_acq_grid_ns); g_st_queued0 = atomic_load(&g_acq_queued_ns); g_st_backend0 = atomic_load(&g_acq_backend_ns); g_st_nvn0 = atomic_load(&g_nvn_ns); g_st_cyc0 = atomic_load(&g_nvn_cyc); g_st_sync0 = atomic_load(&g_sync_ns); g_st_sync_tr0 = atomic_load(&g_sync_tr_ns); tsc_per_ns(); }
     g_st_int[g_st_n] = interval_ms;
     if (++g_st_n < STAT_N) return;
     double secs = (now - g_st_t0) / 1e9, *v = g_st_int;
@@ -1847,8 +1851,8 @@ static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double que
     LOG("[nvn] acquire waits up to frame %llu: %.2f ms a frame for the vsync grid (or the display link, when one drives the frames), %.2f for the texture's queued present to be translated, %.2f for its present on the backend",
         (unsigned long long)n, (atomic_load(&g_acq_grid_ns) - g_st_grid0) / 1e6 / STAT_N, (atomic_load(&g_acq_queued_ns) - g_st_queued0) / 1e6 / STAT_N,
         (atomic_load(&g_acq_backend_ns) - g_st_backend0) / 1e6 / STAT_N);
-    { double r = tsc_per_ns(); if (r > 0) LOG("[nvn] submit CPU time up to frame %llu: %.2f ms a frame on the submitting thread (the rest of submit's time waited); game threads blocked in SyncWait %.2f ms a frame",
-                                              (unsigned long long)n, (atomic_load(&g_nvn_cyc) - g_st_cyc0) / r / 1e6 / STAT_N, (atomic_load(&g_sync_ns) - g_st_sync0) / 1e6 / STAT_N); }
+    { double r = tsc_per_ns(); if (r > 0) LOG("[nvn] submit CPU time up to frame %llu: %.2f ms a frame on the submitting thread (the rest of submit's time waited); game threads blocked in SyncWait %.2f ms a frame on the GPU, %.2f before it on translation",
+                                              (unsigned long long)n, (atomic_load(&g_nvn_cyc) - g_st_cyc0) / r / 1e6 / STAT_N, (atomic_load(&g_sync_ns) - g_st_sync0) / 1e6 / STAT_N, (atomic_load(&g_sync_tr_ns) - g_st_sync_tr0) / 1e6 / STAT_N); }
     if (aq_on()) { static uint64_t pns, pcyc; double r = tsc_per_ns(); uint64_t a = atomic_load(&g_aq_ns), c = atomic_load(&g_aq_cyc);
         if (r > 0) LOG("[nvn] translation thread up to frame %llu: %.2f ms a frame translating (CPU %.2f ms)", (unsigned long long)n, (a - pns) / 1e6 / STAT_N, (c - pcyc) / r / 1e6 / STAT_N);
         pns = a; pcyc = c;

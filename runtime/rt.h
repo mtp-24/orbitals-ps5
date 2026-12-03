@@ -226,6 +226,7 @@ struct KThread {
   void* jmpbuf;
   u64 sleep_lr, sleep_n, sleep_x[31];   /* for threads.txt: catches SleepThread polling loops */
   struct { u32 imm, res, n, h0; u64 lr, a[4]; } svc_hist[24]; u32 svc_hist_n;   /* threads.txt: this thread's last SVCs */
+  volatile u32 svc_now; volatile u64 svc_lr;   /* the SVC it is in now (0: none) and its return address in the game: profile=1 counts blocked time by them */
   void* host;                  /* host thread handle: the stall dump samples where it runs */
 };
 

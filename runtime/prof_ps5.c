@@ -29,6 +29,7 @@ typedef struct {
   u32 ticks, running, game, runtime, wait, other;
   Bucket fn[64];   /* this thread's hottest game functions (a small table: its top few matter) */
   Bucket rt[256];  /* its runtime samples by 64-byte bucket (many small ones: prof_symbols.py sums them by function) */
+  u32 blocked; Bucket blk[64];   /* its blocked ticks by what it waits in: wait kind << 56 | svc << 48 | the game's return address */
 } ThreadCount;
 
 static ThreadCount g_tc[THREADS];
@@ -133,6 +134,15 @@ static void write_window(u64 seconds){
     u64 pcs=t->game+t->runtime+t->wait+t->other;
     fprintf(f,"  thread %llu %s:\n",(unsigned long long)t->id,t->name); top(f,t->fn,64,pcs,8,"    %6.2f%%  %llx\n");
     fprintf(f,"   its runtime (offset + 1, %% of its samples):\n"); top_cut(f,t->rt,256,pcs,80,1000,"    %6.2f%%  +%llx\n"); }
+  fprintf(f,"\nblocked time of the threads that run at least 20 %% (of their ticks; wait kind 1 objects 2 mutex 3 condvar 4 address, the SVC, "
+            "the game's return address):\n");
+  for(int i=0;i<THREADS;i++){ ThreadCount* t=&g_tc[i]; if(!t->ticks || t->running*5<t->ticks || !t->blocked) continue;
+    fprintf(f,"  thread %llu %s: blocked %.0f%%\n",(unsigned long long)t->id,t->name,100.0*t->blocked/t->ticks);
+    for(int r=0;r<6;r++){ int best=-1; u32 bn=0; for(int s=0;s<64;s++) if(t->blk[s].key && !(t->blk[s].n&0x80000000u) && t->blk[s].n>bn){ bn=t->blk[s].n; best=s; }
+      if(best<0 || bn*50<t->ticks) break;
+      u64 k=t->blk[best].key; t->blk[best].n|=0x80000000u;
+      fprintf(f,"    %5.1f%%  kind %llu  svc 0x%02llx  lr %llx\n",100.0*bn/t->ticks,(unsigned long long)(k>>56),(unsigned long long)((k>>48)&0xFF),(unsigned long long)(k&0xFFFFFFFFFFFFull)); }
+    for(int s=0;s<64;s++) t->blk[s].n&=0x7FFFFFFFu; }
   fclose(f); }
 
 static void* prof_thread(void* arg){
@@ -146,7 +156,8 @@ static void* prof_thread(void* arg){
       ThreadCount* tc=&g_tc[i];
       if(!tc->ticks){ tc->id=t->id; snprintf(tc->name,sizeof tc->name,"%s",t->name); }
       tc->ticks++;
-      if(t->wait_kind) continue;
+      if(t->wait_kind){ u32 svc=t->svc_now; u64 lr=t->svc_lr; tc->blocked++;
+        count(tc->blk,64,((u64)(t->wait_kind&0xFF)<<56)|((u64)(svc&0xFF)<<48)|(lr&0xFFFFFFFFFFFFull)); continue; }
       tc->running++;
       u64 pc; if(kernel_thread_pc(t,&pc)) note(tc,pc); }
     if(g_focus){ u64 pc, caller=0; if(plat_thread_pc_caller(g_focus,&pc,&caller)){ u32 r0=g_ftc.runtime, w0=g_ftc.wait; note(&g_ftc,pc);
