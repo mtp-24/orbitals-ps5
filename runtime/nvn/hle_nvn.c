@@ -739,6 +739,7 @@ static _Atomic uint64_t g_swa_n, g_swa_ops, g_swa_subs, g_swa_lists, g_swa_pres;
 static void sync_tr_count(uint64_t tr, const aq_ahead_t *a) {
     if (tr <= 20000) return;   // past 20 us: a wait, not the call's own cost
     atomic_fetch_add(&g_sync_tr_ns, tr);
+    if (!a->ops) return;   // nothing was queued ahead (a lock or a reschedule made the call long): not one of these waits
     atomic_fetch_add(&g_swa_n, 1); atomic_fetch_add(&g_swa_ops, a->ops); atomic_fetch_add(&g_swa_subs, a->subs); atomic_fetch_add(&g_swa_lists, a->lists); atomic_fetch_add(&g_swa_pres, a->pres);
 }
 // SWR_TRACE_SYNC=N[:first_present|trace]: logs up to N sync calls from a chosen present or within SWR_TRACE.
