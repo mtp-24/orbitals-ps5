@@ -17,6 +17,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 import codegen
 from nxloader import Module
@@ -140,6 +141,13 @@ class LiftAliasTests(unittest.TestCase):
         self.assertEqual(self.text[BASE + 0x200].count('CBAR()'), 1)
         self.assertEqual(self.text[BASE + 0x400].count('CBAR()'), 0)
         self.assertIn('SWR_FN(F_8000400)', self.text[BASE + 0x400])
+
+    def test_the_entry_escapes_guest_memory(self):
+        # CBAR keeps a polling load in its loop only while M has escaped (cpu.h SWR_FN); the tests above can pass without
+        # it when clang inlines the poll into main, so the macro is checked directly
+        h = (Path(__file__).resolve().parent.parent / 'runtime/cpu.h').read_text()
+        fn = h[h.index('#define SWR_FN(n) static inline'):]
+        self.assertIn('__asm__("" : : "r"(M))', fn[:fn.index('#endif')])
 
 
 if __name__ == '__main__':

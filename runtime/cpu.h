@@ -25,7 +25,9 @@ typedef float f32; typedef double f64;
    GuestFn, so there is one symbol per function (prof_ps5.c, the entry table). The empty asm takes M: it escapes, so a
    call (another lifted function, a helper, the runtime) may still read and write guest memory. Without it the compiler
    may assume a call leaves guest memory alone, and forward a stored value across it (tests/test_lift_alias.py).
-   A loop that only reads guest memory still needs CBAR() on its backward branch (codegen.py). tcc gets the plain version */
+   A loop that only reads guest memory still needs CBAR() on its backward branch (codegen.py), and that barrier works only
+   because of this escape: without it clang treats the barrier as unable to touch memory reached through M, and hoists the
+   load out of the loop. Keep the escape even with CBAR in place. tcc gets the plain version */
 #if defined(__TINYC__)
 #define SWR_FN(n) void n(CPU* c, u64 e){ u8* const M=c->mem;
 #else
