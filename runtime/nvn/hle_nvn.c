@@ -1775,8 +1775,10 @@ uint64_t nxrt_nvn_display(uint64_t now, int interval, int idx, unsigned *skipped
         if (vsync_at(k) < now) k++;
         if (k > earliest) {
             *skipped = (unsigned)(k - earliest);
-            if (late_now()) {   // the grid moves: this present's vsync is now. Skipped: the whole vsync periods it was late by (a frame of 17 ms: 0)
-                *skipped = (unsigned)((now - vsync_at(earliest)) * 60 / 1000000000ull);
+            if (late_now()) {   // the grid moves: this present's vsync is now. Skipped: the vsyncs its lateness adds up to, the part of one carried on
+                static uint64_t carry;   // (ns x 60) towards the next skipped vsync: frames of 17 ms skip one vsync in 50, of 25 ms one in 2, as a fixed display would
+                uint64_t late = carry + (now - vsync_at(earliest)) * 60;
+                *skipped = (unsigned)(late / 1000000000ull); carry = late % 1000000000ull;
                 k = earliest; g_vs_t0 = now - k * 1000000000ull / 60;
             }
         } else k = earliest;

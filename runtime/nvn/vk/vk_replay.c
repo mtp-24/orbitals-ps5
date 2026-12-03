@@ -2783,7 +2783,7 @@ void vkr_frame(uint64_t frame) {
 
     if (frame % 60 || frame == pf) return;
     // The lines of the work both copies share (GPU time, replay, calls, walks, unbinds, and the totals after them) are copy 0's, with copy 1's counts added
-    // while copy 1 runs (NXRT_VK_PARALLEL); the debug lines of one copy's own counters (setstats, rtw, pw, ub_keep, ubstat, phases) each copy writes for itself
+    // once copy 1 has started (NXRT_VK_PARALLEL); the debug lines of one copy's own counters (setstats, rtw, pw, ub_keep, ubstat, phases) each copy writes for itself
     enum { SUM = VKR_INSTANCE == 0 };
     vkr_counts_t c; vkr_counts(&c);
     vkr_stats_t s = g_st;

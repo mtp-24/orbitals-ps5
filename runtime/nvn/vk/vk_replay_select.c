@@ -50,7 +50,7 @@ void vkr_update(uint64_t dst, uint64_t n, const uint8_t *data) { if (mine()) vkr
 int vkr_fmt_as_ct(int nvn_format, int ct) { return vkr0_fmt_as_ct(nvn_format, ct); }
 void vkr_stats(vkr_stats_t *s) {   // both copies' counts added (every field is a count)
     vkr0_stats(s);
-    if (!g_two) return;
+    if (!g_up) return;   // started, not ready: copy 1's counts stay in the totals after g_two drops
     vkr_stats_t t; vkr1_stats(&t);
     uint64_t *a = (uint64_t *)s; const uint64_t *b = (const uint64_t *)&t;
     for (size_t i = 0; i < sizeof *s / sizeof(uint64_t); i++) a[i] += b[i];
