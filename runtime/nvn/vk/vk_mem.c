@@ -1286,7 +1286,7 @@ void vkm_frame_tick(uint64_t frame) {
           (double)(s.faults - prev.faults) / df, (s.fault_ns - prev.fault_ns) / 1e6 / df, (double)(s.preps - prev.preps) / df,
           (s.writeback_bytes - prev.writeback_bytes) / 1024.0 / df, (double)(s.wb_words - prev.wb_words) / df, (double)(s.wb_kept - prev.wb_kept) / df, (double)(s.wb_stale - prev.wb_stale) / df, (double)(s.wb_merged - prev.wb_merged) / df, (s.uncommitted_pages - prev.uncommitted_pages) * 4096.0 / 1048576.0 / df, (unsigned long long)s.hot_pages, (unsigned long long)s.staging_overflow,
           (unsigned long long)s.staging_waits, usage / 1048576.0, budget / 1048576.0, secs > 0 ? "" : "");
-    if (g_import_align) VKLOG("imported pools: %llu (%.1f MB); %llu live pools left mirrored for want of an import (%llu refused so far)%s", (unsigned long long)atomic_load(&s_imported_pools),
+    if (g_import_align) VKLOG("imported pools: %llu (%.1f MB); %llu pools left mirrored for want of an import, live or retiring (%llu refused so far)%s", (unsigned long long)atomic_load(&s_imported_pools),
                               atomic_load(&s_imported_bytes) / 1048576.0, (unsigned long long)atomic_load(&s_refused_live), (unsigned long long)atomic_load(&s_import_failed),
                               g_import_overlap ? ", imports over retiring pools' pages allowed" : "");
     if (wb_gpu()) { static uint64_t p0, p1, p2, p3; uint64_t a, b, c, d; vkm_wd_counts(&a, &b, &c, &d);
