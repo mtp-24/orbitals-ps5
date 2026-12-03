@@ -1216,8 +1216,9 @@ void vkm_gpu_writebacks(vkm_writeback *ranges, int count) {
     // Every range in an imported pool: nothing is copied (the GPU wrote guest memory itself), so neither barrier has work to order. The submission's
     // end makes the writes visible to the host (vks_host_writes) and each later reader in the replay has its own barrier (pass begin, dispatch,
     // copy). Two full barriers after each pass or dispatch that wrote storage, ~200 a co-op frame. NXRT_VK_WB_LEAN=0: the barriers as before
+    // (not with the flight recorder or memory watch on: their copies after the pass have no barrier of their own, vk_flight.c)
     { static int lean = -1; if (lean < 0) lean = vkc_int("wb_lean", 1);
-      int all = lean; for (int i = 0; i < count && all; i++) all = !ranges[i].land && addr_imported(ranges[i].a, ranges[i].n);
+      int all = lean && !vkf_on(); for (int i = 0; i < count && all; i++) all = !ranges[i].land && addr_imported(ranges[i].a, ranges[i].n);
       if (all) { for (int i = 0; i < count; i++) if (ranges[i].n) imported_wrote(cb, ranges[i].a, ranges[i].n); return; } }
     // These operations only read game buffers and write to independent staging allocations.
     vk_mem_barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,

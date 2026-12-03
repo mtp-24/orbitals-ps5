@@ -315,6 +315,8 @@ static void wcheck(void *arg) {
 }
 void vkw_flush(VkCommandBuffer cb) {
     if (!W.np) return;
+    // the pass's writes first: the write-back flush no longer puts a full barrier after a pass whose writes all landed in imported pools (vk_mem.c)
+    vk_mem_barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     for (int i = 0; i < W.np; i++) { const wat_t *w = &W.pend[i]; VkBuffer b; VkDeviceSize o;
         if (vkm_addr(w->addr, w->size, &b, &o)) { VkBufferCopy c = {o, w->at, w->size}; vkCmdCopyBuffer(cb, b, W.buf, 1, &c); wat_t *h = malloc(sizeof *h); *h = *w; vks_post_fn(wcheck, h); } else free(w->guest); }
     vk_mem_barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);

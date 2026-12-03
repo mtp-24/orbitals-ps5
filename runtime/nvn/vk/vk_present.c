@@ -604,19 +604,19 @@ int vkp_init(int mode) {
     if (make_swapchain() < 0) return -1;
     g_p.cap_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     atomic_store(&g_p.stop, 0);
-    g_p.thread = (HANDLE)_beginthreadex(NULL, 0, present_main, NULL, 0, NULL);
 #if defined(__PS5__)   // the picture delay (lat_main): only the PS5's audio output waits for its pictures (audio.c av_delay)
     {
         VkSemaphoreTypeCreateInfo tci = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
         VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci, 0};
         g_p.lat_pw = g_vk.has.present_id && g_vk.has.present_wait && vkWaitForPresentKHR && vkc_int("present_wait_av", 1);
-        if (g_p.thread && vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_p.lat_tl) == VK_SUCCESS) {
-            g_p.lat_thread = (HANDLE)_beginthreadex(NULL, 0, lat_main, NULL, 0, NULL);
-            if (!g_p.lat_thread) { vkDestroySemaphore(g_vk.dev, g_p.lat_tl, NULL); g_p.lat_tl = VK_NULL_HANDLE; }
-        }
+        if (vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_p.lat_tl) != VK_SUCCESS) g_p.lat_tl = VK_NULL_HANDLE;   // set before the present thread reads it
     }
 #else
     (void)lat_main;
+#endif
+    g_p.thread = (HANDLE)_beginthreadex(NULL, 0, present_main, NULL, 0, NULL);
+#if defined(__PS5__)
+    if (g_p.lat_tl && g_p.thread) g_p.lat_thread = (HANDLE)_beginthreadex(NULL, 0, lat_main, NULL, 0, NULL);   // (none: the picture delay goes unmeasured, the audio waits for nothing)
 #endif
     atomic_store(&g_vk.presenting, g_p.thread != NULL);
     return g_p.thread ? 0 : -1;

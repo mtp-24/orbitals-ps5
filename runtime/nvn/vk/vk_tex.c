@@ -101,8 +101,8 @@ static void shape(const nvn_texdesc *d, VkImageType *type, VkImageViewType *vt, 
 // NXRT_VK_RT_DCC=1 (test, off by default): colour render targets declare the formats they are viewed as (their own and its sRGB / UNORM twin,
 // VkImageFormatListCreateInfo). A mutable-format image with no list has no DCC on RADV before GFX11 (radv_are_formats_dcc_compatible), and with no DCC
 // a target resting in GENERAL gets no fast clear either: every colour target of the frame was read and written uncompressed. A view in a format
-// outside the list is outside what the image allows and may read DCC-compressed data wrongly: each such pair is logged [RED] (rt_dcc_view) so a run
-// shows whether the game ever asks for one before this goes on by default
+// outside the list is invalid usage (VUID-VkImageViewCreateInfo-pNext-01585) and reads DCC-compressed data wrongly: each such pair is logged [RED]
+// (rt_dcc_view); any [RED] in a run means the switch stays off until those views are handled
 static int rt_dcc_on(void) { static int v = -1; if (v < 0) v = vkc_int("rt_dcc", 0); return v; }
 static VkFormat srgb_twin(VkFormat f) {
     switch (f) {
