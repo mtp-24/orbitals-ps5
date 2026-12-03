@@ -14,6 +14,8 @@ A request is a file <name>.req whose first line is one command:
   stop            close PPSA99300 if it runs (only this title)
   status          is PPSA99300 running; the focused app
   klog [BYTES]    the last BYTES of the kernel log (default 65536, at most 4 MiB), as text in the answer
+  crc32 PATH      size and CRC32 of a file under /data/homebrew/PPSA99300 or /data/orbitals, read on the console (ftpsrv shows SELF
+                  files decrypted, so SIZE and RETR cannot check an uploaded eboot.bin)
 Anything else is refused. Requests run in name order; name them so they sort (e.g. 0001-launch.req).
 
 Run: caffeinate -i python3 ps5/relay/orbitals_relay.py      (caffeinate keeps the Mac from idle sleep while it runs)
@@ -37,8 +39,10 @@ TITLE = "PPSA99300"
 RELAY_DIR = f"/data/homebrew/{TITLE}/relay"
 ENGINE = "http://127.0.0.1:19113"
 FTPSRV = "/data/pldmgr/payloads/repo/ftpsrv@e8cce5d1/ftpsrv_v0.22.elf"
-POLL_S = 3
-HEARTBEAT_S = 30
+POLL_S = 2            # after a request, for BUSY_S
+POLL_IDLE_S = 20      # otherwise: every FTP session costs the game frames (a benchmark with a 3 s poll had 179 repeated frames in
+BUSY_S = 60           # a 40 s window, 0-5 with no polling); a request waits at most this long for its first answer
+HEARTBEAT_S = 60
 FTP_DOWN_RESTART_S = 15     # FTP silent this long while the engine still reaches the console: start ftpsrv again
 FTPSRV_RESTART_GAP_S = 60
 KLOG_DEFAULT, KLOG_MAX = 65536, 4 << 20
@@ -102,7 +106,13 @@ def do(cmd: str, args: list[str]) -> dict:
                 return {"ok": False, "error": "klog takes a byte count"}
         r = engine("GET", f"/api/ps5/klog?addr={CONSOLE}&max_bytes={n}", timeout=60)
         return {"ok": "text" in r, "text": r.get("text", ""), **({} if "text" in r else {"engine": r})}
-    return {"ok": False, "error": f"unknown command {cmd!r} (launch, stop, status, klog [bytes])"}
+    if cmd == "crc32":
+        path = args[0] if args else ""
+        if not (path.startswith(f"/data/homebrew/{TITLE}/") or path.startswith("/data/orbitals/")) or ".." in path:
+            return {"ok": False, "error": "crc32 takes a file under the title's folder or /data/orbitals"}
+        r = engine("POST", "/api/ps5/fs/hash", {"addr": CONSOLE, "path": path, "algo": "crc32"}, timeout=300)
+        return {"ok": "crc32" in r and not r.get("err"), "crc32": r.get("crc32"), "size": r.get("size"), **({} if "crc32" in r else {"engine": r})}
+    return {"ok": False, "error": f"unknown command {cmd!r} (launch, stop, status, klog [bytes], crc32 path)"}
 
 
 def ftp() -> ftplib.FTP:
@@ -145,6 +155,7 @@ def main() -> None:
     last_beat = 0.0
     ftp_ok_at = time.time()
     last_restart = 0.0
+    busy_until = 0.0
     while True:
         try:
             f = ftp()
@@ -161,8 +172,9 @@ def main() -> None:
                 put(f, name[:-4] + ".out", res)
                 delete(f, f"{RELAY_DIR}/{name}")
                 log(f"{name}: {cmd} {' '.join(args)} -> ok={res.get('ok')} {res.get('error', '')}")
+                busy_until = time.time() + BUSY_S
             if time.time() - last_beat >= HEARTBEAT_S:
-                put(f, "heartbeat.json", {"alive": True, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "poll_s": POLL_S})
+                put(f, "heartbeat.json", {"alive": True, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "poll_s": POLL_S, "poll_idle_s": POLL_IDLE_S})
                 last_beat = time.time()
             f.quit()
         except (OSError, EOFError, ftplib.Error) as e:
@@ -175,7 +187,7 @@ def main() -> None:
                     r = engine("POST", "/api/ps5/pldmgr/launch", {"host": CONSOLE, "path": FTPSRV}, timeout=60)
                     log(f"ftp down {down:.0f} s ({e}); started ftpsrv again: {r}")
                     last_restart = time.time()
-        time.sleep(POLL_S)
+        time.sleep(POLL_S if time.time() < busy_until else POLL_IDLE_S)
 
 
 if __name__ == "__main__":

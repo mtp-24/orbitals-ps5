@@ -109,11 +109,12 @@ class FtpConsole:
     def write(self, path, text):
         """the whole file at once: written beside it and renamed, so the title never reads half of it"""
         f = self.ftp(); tmp = path + '.part'
+        self.delete(tmp)   # ftpsrv v0.22 does not truncate a file STOR overwrites
         f.storbinary(f'STOR {tmp}', io.BytesIO(text.encode() if isinstance(text, str) else text))
         try:
             f.sendcmd(f'RNFR {tmp}'); f.sendcmd(f'RNTO {path}')
         except ftplib.error_perm:   # no rename on this server: written in place
-            f.storbinary(f'STOR {path}', io.BytesIO(text.encode() if isinstance(text, str) else text)); self.delete(tmp)
+            self.delete(path); f.storbinary(f'STOR {path}', io.BytesIO(text.encode() if isinstance(text, str) else text)); self.delete(tmp)
 
     def stat(self, path):
         f = self.ftp()
@@ -171,7 +172,7 @@ TITLE = 'PPSA99300'
 RELAY = f'/data/homebrew/{TITLE}/relay'
 
 
-def relay(c, cmd, timeout=120):
+def relay(c, cmd, timeout=150):
     """launch / stop / status / klog through the relay (ps5/relay/orbitals_relay.py on the computer with PS5Upload); its answer as a dict"""
     name = f'{int(time.time() * 1000)}-{cmd.split()[0]}'
     c.write(f'{RELAY}/{name}.req', cmd + '\n')
@@ -182,7 +183,7 @@ def relay(c, cmd, timeout=120):
             return out
         time.sleep(0.5)
     hb = c.read(f'{RELAY}/heartbeat.json', 0, 4096)
-    sys.exit(f'the relay did not answer {cmd!r} in {timeout} s (heartbeat: {hb.decode(errors="replace") or "none"}): is orbitals_relay.py running on the PS5Upload computer?')
+    sys.exit(f'the relay did not answer {cmd!r} in {timeout} s (heartbeat, written every 60 s: {hb.decode(errors="replace") or "none"}): is orbitals_relay.py running on the PS5Upload computer?')
 
 
 def connect(addr=None, ftp=None):

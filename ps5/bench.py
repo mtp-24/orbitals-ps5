@@ -10,7 +10,7 @@ and the relay with --ftp / $ORBITALS_FTP=1).
 The title must be running (deploy, or launched by hand) and set up for the driver (drive.py setup, once). One run takes about 7 minutes.
 Compare like with like: the same console, settings and view; one run is +-1-2 %.
 """
-import argparse, contextlib, io, os, re, sys, time
+import argparse, contextlib, io, os, re, sys, time, zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent)); import drive
@@ -63,9 +63,15 @@ def deploy(c, eboot):
     print('stop:', drive.relay(c, 'stop').get('ok'), flush=True)
     time.sleep(8)   # a launch right after a stop can fail (0x80940033)
     dest = f'/data/homebrew/{drive.TITLE}/eboot.bin'
+    c.delete(dest)   # ftpsrv v0.22 does not truncate a file STOR overwrites: a shorter build kept the old one's tail
     with open(eboot, 'rb') as fh:
         c.ftp().storbinary(f'STOR {dest}', fh, blocksize=1 << 20)
-    print(f'uploaded {eboot} ({os.path.getsize(eboot) >> 20} MB)', flush=True)
+    # checked through the relay: ftpsrv shows a SELF decrypted (another size and other bytes), so SIZE / RETR cannot check it
+    data = open(eboot, 'rb').read(); size, crc = len(data), zlib.crc32(data) & 0xffffffff
+    r = drive.relay(c, f'crc32 {dest}', timeout=300)
+    if r.get('size') != size or r.get('crc32') != crc:
+        sys.exit(f'upload of {eboot}: the console has {r.get("size")} bytes crc32 {r.get("crc32")}, here {size} crc32 {crc} (the title was not started)')
+    print(f'uploaded {eboot} ({size >> 20} MB, crc32 checked)', flush=True)
     r = drive.relay(c, 'launch'); print('launch:', r.get('ok'), r.get('error', ''), flush=True)
 
 
