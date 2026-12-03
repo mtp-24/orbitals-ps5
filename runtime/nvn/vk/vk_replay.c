@@ -2782,7 +2782,9 @@ void vkr_frame(uint64_t frame) {
     if (g_pd) PD("---- the frame after present %llu ----", (unsigned long long)frame);
 
     if (frame % 60 || frame == pf) return;
-    if (VKR_INSTANCE != 0) return;   // copy 1's counts go into copy 0's lines: one set of lines a report, whatever the number of workers
+    // The lines of the work both copies share (GPU time, replay, calls, walks, unbinds, and the totals after them) are copy 0's, with copy 1's counts added
+    // while copy 1 runs (NXRT_VK_PARALLEL); the debug lines of one copy's own counters (setstats, rtw, pw, ub_keep, ubstat, phases) each copy writes for itself
+    enum { SUM = VKR_INSTANCE == 0 };
     vkr_counts_t c; vkr_counts(&c);
     vkr_stats_t s = g_st;
 #if VKR_INSTANCE == 0
@@ -2793,14 +2795,14 @@ void vkr_frame(uint64_t frame) {
           for (size_t i = 0; i < sizeof s / sizeof(uint64_t); i++) ((uint64_t *)&s)[i] += ((const uint64_t *)&s1)[i]; } }
 #endif
     static uint64_t pgn, pgs; uint64_t gn = c.gpu_ns, gs = c.gpu_subs;
-    if (gs > pgs) VKLOG("GPU time up to frame %llu: %.2f ms per frame (%.2f ms per submission, %.1f submissions per frame; timestamps around each submission's replay)",
+    if (SUM && gs > pgs) VKLOG("GPU time up to frame %llu: %.2f ms per frame (%.2f ms per submission, %.1f submissions per frame; timestamps around each submission's replay)",
                         (unsigned long long)frame, (gn - pgn) / 1e6 / (double)(frame - pf), (gn - pgn) / 1e6 / (double)(gs - pgs), (double)(gs - pgs) / (double)(frame - pf));
     pgn = gn; pgs = gs;
     if (g_ss_on > 0 && g_ss_sets) { VKLOG("descriptor set inputs (setstats): %.1f sets per frame; seen in this or the last frame: %.1f %% with their exact inputs, %.1f %% with uniform ranges as size and 1 MB region (dynamic offsets)",
                                           (double)g_ss_sets / (double)(frame - pf), 100.0 * (double)g_ss_hit_exact / (double)g_ss_sets, 100.0 * (double)g_ss_hit_dyn / (double)g_ss_sets);
                                     g_ss_sets = g_ss_hit_exact = g_ss_hit_dyn = 0; }
     uint64_t df = frame - pf; vkp_stats_t ps; vkp_stats(&ps); uint64_t shl, shf; vksh_stats(&shl, &shf);
-    VKLOG("replay up to frame %llu, per frame: %.1f draws (%.1f skipped: no shader %llu, no pipeline %llu, no target %llu in all), %.1f passes, %.1f dispatches, %.1f clears, "
+    if (SUM) VKLOG("replay up to frame %llu, per frame: %.1f draws (%.1f skipped: no shader %llu, no pipeline %llu, no target %llu in all), %.1f passes, %.1f dispatches, %.1f clears, "
           "%.1f texture copies, %.1f buffer copies / updates / fills, %.1f descriptor sets, %.1f write-backs; %llu graphics + %llu compute pipelines (%.1f ms creating, worst %.1f ms), %llu shaders (%llu unusable)",
           (unsigned long long)frame, (double)(s.draws - prev.draws) / df, (double)(s.draws_skipped - prev.draws_skipped) / df, (unsigned long long)s.skip_no_shader,
           (unsigned long long)s.skip_no_pipeline, (unsigned long long)s.skip_no_target, (double)(s.passes - prev.passes) / df, (double)(s.dispatches - prev.dispatches) / df,
@@ -2809,11 +2811,11 @@ void vkr_frame(uint64_t frame) {
           ps.create_ns / 1e6, ps.max_ns / 1e6, (unsigned long long)shl, (unsigned long long)shf);
     { static uint64_t pv, pset, pskip, preu, pna, puc, puh, pus, pbind; uint64_t vkm_wb_noaccess_bytes(void); uint64_t na = vkm_wb_noaccess_bytes();
       void vkm_use_counts(uint64_t *, uint64_t *, uint64_t *); uint64_t uc_, uh_, us_; vkm_use_counts(&uc_, &uh_, &us_);
-      VKLOG("replay calls per frame: dynamic state groups set %.1f, already set %.1f (dyn_dedupe); buffer views made %.1f; descriptor sets reused %.1f (set_reuse); write-backs into CPU_NO_ACCESS pools %.0f KB; memory uses %.0f (fast %.0f, synced %.0f); redundant descriptor binds skipped %.1f",
+      if (SUM) VKLOG("replay calls per frame: dynamic state groups set %.1f, already set %.1f (dyn_dedupe); buffer views made %.1f; descriptor sets reused %.1f (set_reuse); write-backs into CPU_NO_ACCESS pools %.0f KB; memory uses %.0f (fast %.0f, synced %.0f); redundant descriptor binds skipped %.1f",
           (double)(c.n_ds_set - pset) / df, (double)(c.n_ds_skip - pskip) / df, (double)(c.n_bview - pv) / df, (double)(c.n_set_reused - preu) / df, (double)(na - pna) / 1024.0 / df, (double)(uc_ - puc) / df, (double)(uh_ - puh) / df, (double)(us_ - pus) / df, (double)(c.n_dup_set_binds - pbind) / df); puc = uc_; puh = uh_; pus = us_; pv = c.n_bview; pset = c.n_ds_set; pskip = c.n_ds_skip; preu = c.n_set_reused; pna = na; pbind = c.n_dup_set_binds; }
-    { static uint64_t cy0, ns0; VKLOG("replay command walks per frame: %.2f M TSC cycles on the CPU, %.2f ms", (double)(c.exec_cyc - cy0) / 1e6 / df, (double)(c.exec_ns - ns0) / 1e6 / df);
+    { static uint64_t cy0, ns0; if (SUM) VKLOG("replay command walks per frame: %.2f M TSC cycles on the CPU, %.2f ms", (double)(c.exec_cyc - cy0) / 1e6 / df, (double)(c.exec_ns - ns0) / 1e6 / df);
       cy0 = c.exec_cyc; ns0 = c.exec_ns; }
-    { static uint64_t u0, u1; if (c.rt_unbind_kept - u0) VKLOG("target unbinds per frame: %.1f left the pass open (rt_unbind_keep), %.1f made real later", (double)(c.rt_unbind_kept - u0) / df, (double)(c.rt_unbind_real - u1) / df); u0 = c.rt_unbind_kept; u1 = c.rt_unbind_real; }
+    { static uint64_t u0, u1; if (SUM && c.rt_unbind_kept - u0) VKLOG("target unbinds per frame: %.1f left the pass open (rt_unbind_keep), %.1f made real later", (double)(c.rt_unbind_kept - u0) / df, (double)(c.rt_unbind_real - u1) / df); u0 = c.rt_unbind_kept; u1 = c.rt_unbind_real; }
     if (g_rtw_on > 0) { static uint64_t rp[16]; char b[600]; int o = 0;
         for (int k = 1; k < 16; k++) if (g_rtw[k] - rp[k]) o += snprintf(b + o, sizeof b - o, " %s %.1f;", g_rtw_name[k], (double)(g_rtw[k] - rp[k]) / df);
         memcpy(rp, g_rtw, sizeof rp); VKLOG("target binds that ended the pass, per frame, by difference:%s", o ? b : " none"); }
@@ -2831,9 +2833,9 @@ void vkr_frame(uint64_t frame) {
               (double)(g_ub_bind - a0) / df, (double)(g_ub_ovl - a1) / df, (double)(g_ub_full - a2) / df, (double)(g_ub_draws - a3) / df, (double)(g_ub_draws_ok - a4) / df, (double)(g_ub_word - a5) / df);
         a0 = g_ub_bind; a1 = g_ub_ovl; a2 = g_ub_full; a3 = g_ub_draws; a4 = g_ub_draws_ok; a5 = g_ub_word; }
     { uint64_t vkp_gpl_stats(uint64_t *, uint64_t *, uint64_t *); uint64_t gl, gf, gns, gp = vkp_gpl_stats(&gl, &gf, &gns);
-      if (gl || gf) VKLOG("pipelines linked from parts so far: %llu (%llu made whole instead); %llu parts made, %.0f ms", (unsigned long long)gl, (unsigned long long)gf, (unsigned long long)gp, gns / 1e6); }
-    if (s.plain_nocmp) VKLOG("plain samples given a sampler without comparison so far: %llu (plain_nocmp)", (unsigned long long)s.plain_nocmp);
-    if (ps.prewarmed) VKLOG("pipelines made ahead by the prewarm up to frame %llu: %llu (%.1f ms on its threads)", (unsigned long long)frame, (unsigned long long)ps.prewarmed, ps.prewarm_ns / 1e6);
+      if (SUM && (gl || gf)) VKLOG("pipelines linked from parts so far: %llu (%llu made whole instead); %llu parts made, %.0f ms", (unsigned long long)gl, (unsigned long long)gf, (unsigned long long)gp, gns / 1e6); }
+    if (SUM && s.plain_nocmp) VKLOG("plain samples given a sampler without comparison so far: %llu (plain_nocmp)", (unsigned long long)s.plain_nocmp);
+    if (SUM && ps.prewarmed) VKLOG("pipelines made ahead by the prewarm up to frame %llu: %llu (%.1f ms on its threads)", (unsigned long long)frame, (unsigned long long)ps.prewarmed, ps.prewarm_ns / 1e6);
     if (ph_on()) { static uint64_t pp[PH_N], pt0, pn0, pu; uint64_t tn = PH_T(), nn = now_ns(); double tsc = pn0 && nn > pn0 ? (double)(tn - pt0) / (double)(nn - pn0) : 0; pt0 = tn; pn0 = nn;
         if (!tsc) tsc = 3.2;   // cycles a ns until two reports give the rate
         double k = 1e6 * (double)df * tsc; uint64_t uc = vkm_use_cycles();
