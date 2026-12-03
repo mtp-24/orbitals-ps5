@@ -1,0 +1,79 @@
+"""A whole benchmark session on the console, hands off: deploy once, then one bench run per setting, each run's log and profile windows
+downloaded before the next start, and the console's Orbitals.ini and Orbitals.env put back as they were at the end (also after a failure).
+
+  session.py NAME [--no-deploy] [--eboot PATH] [--ini KEY=VAL ...] RUN [RUN ...]
+  RUN: LABEL or LABEL:KEY=VAL,KEY=VAL  (Orbitals.env lines for that run, beside the driver's own, as bench.py env writes them)
+
+  session.py acq --ini display_resolution=0 scene_resolution=0 ue_fps=60 profile=1 \\
+      off:NXRT_VK_PARALLEL=1,NXRT_VK_SPLIT=1 on:NXRT_VK_PARALLEL=1,NXRT_VK_SPLIT=1,NXRT_NVN_LATE_NOW=1
+
+Goes over FTP and the relay (as bench.py --ftp). Writes build/ps5/runs/NAME/: console-before/ (the ini and env it found), and per run
+LABEL/ with bench.txt (the bench's lines), Orbitals.log and the profile-*.txt the run wrote. About 8 minutes a run plus 2 for the deploy.
+"""
+import argparse, contextlib, io, sys, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent)); import drive, bench
+
+
+class Tee(io.TextIOBase):
+    def __init__(self, *outs): self.outs = outs
+    def write(self, s):
+        for o in self.outs: o.write(s); o.flush()
+        return len(s)
+
+
+def listing(c):
+    """the console folder's profile windows: name -> the LIST line's date (ftpsrv gives minutes), to tell a run's new files from older ones"""
+    lines = []; c.ftp().retrlines(f'LIST {drive.DIR}', lines.append)
+    return {l.split()[-1]: ' '.join(l.split()[5:8]) for l in lines if ' profile-' in l}
+
+
+def restart(c):
+    print('stop:', drive.relay(c, 'stop').get('ok'), flush=True)
+    time.sleep(8)   # a launch right after a stop can fail (0x80940033)
+    r = drive.relay(c, 'launch'); print('launch:', r.get('ok'), r.get('error', ''), flush=True)
+    if not r.get('ok'): sys.exit('the title did not start')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('name'); ap.add_argument('runs', nargs='+')
+    ap.add_argument('--ini', nargs='*', default=[]); ap.add_argument('--no-deploy', action='store_true')
+    ap.add_argument('--eboot', default=str(drive.ROOT / 'build/ps5/title/dist/PPSA99300/eboot.bin'))
+    ap.add_argument('--console', default=None)
+    a = ap.parse_args()
+    runs = []
+    for r in a.runs:
+        label, _, env = r.partition(':')
+        runs.append((label, [kv for kv in env.split(',') if kv]))
+    out = drive.ROOT / 'build/ps5/runs' / a.name
+    c = drive.connect(a.console, True)
+    before = out / 'console-before'; before.mkdir(parents=True, exist_ok=True)
+    saved = {n: c.read(f'{drive.DIR}/{n}', 0, 1 << 20) for n in ('Orbitals.ini', 'Orbitals.env')}
+    for n, b in saved.items(): (before / n).write_bytes(b)
+    print(f'saved the console\'s Orbitals.ini ({len(saved["Orbitals.ini"])} bytes) and Orbitals.env in {before}', flush=True)
+    try:
+        if a.ini: bench.set_ini(c, a.ini)
+        for i, (label, env) in enumerate(runs):
+            print(f'\n== {label}: env {env or "(the driver\'s lines only)"}', flush=True)
+            c.write(f'{drive.DIR}/Orbitals.env', '\n'.join(bench.BASE + env) + '\n')
+            old = listing(c)
+            if i == 0 and not a.no_deploy: bench.deploy(c, a.eboot)
+            else: restart(c)
+            d = out / label; d.mkdir(parents=True, exist_ok=True)
+            with open(d / 'bench.txt', 'w') as fh, contextlib.redirect_stdout(Tee(sys.__stdout__, fh)):
+                bench.run(c, label, 'title')
+            new = [n for n, when in listing(c).items() if old.get(n) != when]
+            for n in sorted(new): c.download(f'{drive.DIR}/{n}', d)
+            c.download(drive.LOG, d)
+            print(f'{label}: {len(new)} profile windows and the log in {d}', flush=True)
+    finally:
+        for n, b in saved.items(): c.write(f'{drive.DIR}/{n}', b)   # the bytes as read
+        back = all(c.read(f'{drive.DIR}/{n}', 0, 1 << 20) == b for n, b in saved.items())
+        print(f'\nconsole settings put back: {"yes, byte for byte" if back else "NO: check " + str(before)}', flush=True)
+        print('stop:', drive.relay(c, 'stop').get('ok'), flush=True)
+
+
+if __name__ == '__main__':
+    main()
