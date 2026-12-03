@@ -790,9 +790,9 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
 static NVNsyncWaitResult sync_wait_(const NVNsync *s, uint64_t timeout) {
     sync_t *o = (sync_t *)s;
     uint32_t kind = nvn_sync_kind(o);
-    uint64_t tr0 = now_ns();
-    aq_ahead_t ah = {0};   // what the wait is behind: everything queued for an unfenced sync, up to its own operation for a queued fence
+    aq_ahead_t ah = {0};   // what the wait is behind: everything queued for an unfenced sync, up to its own operation for a queued fence (before tr0: not in the wait's time)
     if (timeout && aq_busy()) ah = aq_ahead(kind != 0, nvn_sync_value(o));
+    uint64_t tr0 = now_ns();
     if (!kind && timeout) {
         TRS0();
         aq_translate_sync(o, timeout);   // a command buffer still queued for translation can own this fence
@@ -1662,10 +1662,11 @@ static void aq_translate_sync(const sync_t *sync, uint64_t timeout) {
 static aq_ahead_t aq_ahead(int fenced, uint64_t value) {
     aq_ahead_t a = {0};
     uint64_t upto = !fenced ? g_aq_tail : (value & AQ_SEQ) ? value & ~AQ_SEQ : 0;
-    if (!upto) return a;
+    if (upto <= atomic_load(&g_aq_done)) return a;   // already translated: no lock (aq_wait_seq takes none either)
     pthread_mutex_lock(&g_aq_mu);
-    uint64_t last = upto < g_aq_tail ? upto : g_aq_tail;
-    for (uint64_t q = atomic_load(&g_aq_done) + 1; q <= last; q++) {   // live slots: aq_push reuses one only once its operation is done
+    uint64_t last = upto < g_aq_tail ? upto : g_aq_tail, q = atomic_load(&g_aq_done) + 1;
+    if (g_aq_tail >= AQ_N && q < g_aq_tail - AQ_N + 1) q = g_aq_tail - AQ_N + 1;   // aq_push reuses a slot once its operation is taken (g_aq_head), which can be before it is done: only the last AQ_N are whole
+    for (; q <= last; q++) {
         const aop_t *op = &g_aq[q % AQ_N];
         a.ops++; if (op->kind == 1) { a.subs++; a.lists += (uint64_t)op->n; } else if (op->kind == 2) a.pres++;
     }
@@ -1861,11 +1862,12 @@ NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow
 // ---------- Frame statistics: frame time and work every 300 frames, and the NVN calls of a frame (nxnative's "[nvn] frame N" lines, counted by the registry) ----------
 enum { STAT_N = 300 };
 static double g_st_int[STAT_N]; static int g_st_n; static uint64_t g_st_grid0, g_st_queued0, g_st_backend0, g_st_sync_tr0;
-static uint64_t g_st_t0, g_st_skip0, g_st_wait0, g_st_nvn0, g_st_cyc0, g_st_sync0;
+static uint64_t g_st_t0, g_st_skip0, g_st_wait0, g_st_nvn0, g_st_cyc0, g_st_sync0, g_st_swa0[5];
 static int dcmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double queued_ms) {
     if (!g_st_n) { g_st_t0 = now; g_st_skip0 = g_vs_skipped; g_st_wait0 = atomic_load(&g_acq_wait_ns);
-                  g_st_grid0 = atomic_load(&g_acq_grid_ns); g_st_queued0 = atomic_load(&g_acq_queued_ns); g_st_backend0 = atomic_load(&g_acq_backend_ns); g_st_nvn0 = atomic_load(&g_nvn_ns); g_st_cyc0 = atomic_load(&g_nvn_cyc); g_st_sync0 = atomic_load(&g_sync_ns); g_st_sync_tr0 = atomic_load(&g_sync_tr_ns); tsc_per_ns(); }
+                  g_st_grid0 = atomic_load(&g_acq_grid_ns); g_st_queued0 = atomic_load(&g_acq_queued_ns); g_st_backend0 = atomic_load(&g_acq_backend_ns); g_st_nvn0 = atomic_load(&g_nvn_ns); g_st_cyc0 = atomic_load(&g_nvn_cyc); g_st_sync0 = atomic_load(&g_sync_ns); g_st_sync_tr0 = atomic_load(&g_sync_tr_ns);
+                  g_st_swa0[0] = atomic_load(&g_swa_n); g_st_swa0[1] = atomic_load(&g_swa_ops); g_st_swa0[2] = atomic_load(&g_swa_subs); g_st_swa0[3] = atomic_load(&g_swa_lists); g_st_swa0[4] = atomic_load(&g_swa_pres); tsc_per_ns(); }
     g_st_int[g_st_n] = interval_ms;
     if (++g_st_n < STAT_N) return;
     double secs = (now - g_st_t0) / 1e9, *v = g_st_int;
@@ -1879,11 +1881,12 @@ static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double que
         (atomic_load(&g_acq_backend_ns) - g_st_backend0) / 1e6 / STAT_N);
     { double r = tsc_per_ns(); if (r > 0) LOG("[nvn] submit CPU time up to frame %llu: %.2f ms a frame on the submitting thread (the rest of submit's time waited); game threads blocked in SyncWait %.2f ms a frame on the GPU, %.2f before it on translation",
                                               (unsigned long long)n, (atomic_load(&g_nvn_cyc) - g_st_cyc0) / r / 1e6 / STAT_N, (atomic_load(&g_sync_ns) - g_st_sync0) / 1e6 / STAT_N, (atomic_load(&g_sync_tr_ns) - g_st_sync_tr0) / 1e6 / STAT_N);
-        static uint64_t pn, po, ps, pl, pp; uint64_t wn = atomic_load(&g_swa_n), wo = atomic_load(&g_swa_ops), ws = atomic_load(&g_swa_subs), wl = atomic_load(&g_swa_lists), wp = atomic_load(&g_swa_pres);
+        uint64_t pn = g_st_swa0[0], po = g_st_swa0[1], ps = g_st_swa0[2], pl = g_st_swa0[3], pp = g_st_swa0[4];
+        uint64_t wn = atomic_load(&g_swa_n), wo = atomic_load(&g_swa_ops), ws = atomic_load(&g_swa_subs), wl = atomic_load(&g_swa_lists), wp = atomic_load(&g_swa_pres);
         double k = wn > pn ? (double)(wn - pn) : 1;
-        LOG("[nvn] SyncWait translation waits up to frame %llu: %.2f a frame; queued ahead of the awaited fence when one began, on average %.2f operations (%.2f submissions holding %.1f command lists, %.2f presents)",
+        if (aq_on()) LOG("[nvn] SyncWait translation waits up to frame %llu: %.2f a frame; queued ahead of the awaited fence when one began, on average %.2f operations (%.2f submissions holding %.1f command lists, %.2f presents)",
             (unsigned long long)n, (double)(wn - pn) / STAT_N, (wo - po) / k, (ws - ps) / k, (wl - pl) / k, (wp - pp) / k);
-        pn = wn; po = wo; ps = ws; pl = wl; pp = wp; }
+        }
     if (aq_on()) { static uint64_t pns, pcyc; double r = tsc_per_ns(); uint64_t a = atomic_load(&g_aq_ns), c = atomic_load(&g_aq_cyc);
         if (r > 0) LOG("[nvn] translation thread up to frame %llu: %.2f ms a frame translating (CPU %.2f ms)", (unsigned long long)n, (a - pns) / 1e6 / STAT_N, (c - pcyc) / r / 1e6 / STAT_N);
         pns = a; pcyc = c;
