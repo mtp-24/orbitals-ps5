@@ -268,7 +268,10 @@ def fix_undef(code, pc, w):
 def emit_function(prog, f, funcs):
     s = f.addrs; sset = set(s)
     L = f.leaders
-    out = ['void %s(CPU* RESTRICT c, u64 e){' % f.name, ' u8* const M=c->mem;']
+    # SWR_FN (cpu.h): guest memory M as a restrict parameter. So that a loop which only reads guest memory still sees
+    # other threads' stores (a poll), every backward branch and every jump through D_ is a compiler barrier (CBAR):
+    # without one the compiler may hoist the load out of the loop and spin forever (tests/test_lift_alias.py)
+    out = ['SWR_FN(%s)' % f.name]
     need_d = len(L) > 1
     if need_d:
         out.append(' if(UNLIKELY(e!=%s)){ c->pc=e; goto D_; }' % lit(f.start))
@@ -287,6 +290,9 @@ def emit_function(prog, f, funcs):
         if t in funcs and t not in dyn: return '%s(c,%s);' % (funcs[t].name, lit(t))
         return 'CALLDYN(%s);' % lit(t)
 
+    def local(t, x):   # a branch inside the function: a backward one closes a loop, so it is a barrier (above)
+        return ('{ CBAR(); goto L_%X; }' if t <= x else 'goto L_%X;') % t
+
     for i, x in enumerate(s):
         if x in L: out.append('L_%X:' % x)
         w, r = prog.decode(x)
@@ -300,20 +306,20 @@ def emit_function(prog, f, funcs):
             k = r[0]
             if k == 'b':
                 t = r[1]
-                out.append(' goto L_%X;' % t if t in sset else ' ' + tail(t))
+                out.append(' ' + local(t, x) if t in sset else ' ' + tail(t))
                 continue
             if k == 'bc':
                 cnd, t = r[1], r[2]
                 if cnd == '1':
-                    out.append(' goto L_%X;' % t if t in sset else ' ' + tail(t)); continue
-                out.append(' if(%s) %s' % (cnd, 'goto L_%X;' % t if t in sset else tail(t)))
+                    out.append(' ' + local(t, x) if t in sset else ' ' + tail(t)); continue
+                out.append(' if(%s) %s' % (cnd, local(t, x) if t in sset else tail(t)))
             elif k == 'bl':
                 t = r[1]
                 out.append(' c->x[30]=%s; %s if(UNLIKELY(c->pc!=%s)) return;' % (lit(nxt), call(t), lit(nxt)))
             elif k == 'blr':
                 out.append(' { u64 t_=%s; c->x[30]=%s; CALLDYN(t_); if(UNLIKELY(c->pc!=%s)) return; }' % (r[1], lit(nxt), lit(nxt)))
             elif k == 'br':
-                if need_d: out.append(' c->pc=%s; goto D_;' % r[1])
+                if need_d: out.append(' CBAR(); c->pc=%s; goto D_;' % r[1])
                 else: out.append(' { u64 t_=%s; CALLDYN(t_); return; }' % r[1])
                 continue
             elif k == 'ret':

@@ -25,7 +25,7 @@ a = cli.parse_args()
 hot = [l.strip() for l in open(a.hot) if l.strip().startswith("F_")][:a.max]
 rank = {n: i for i, n in enumerate(hot)}
 os.makedirs(a.out, exist_ok=True)
-head = re.compile(r"^void (F_[0-9A-F]+)\(CPU\* RESTRICT c, u64 e\)\{\s*$")
+head = re.compile(r"^(?:void (F_[0-9A-F]+)\(CPU\* RESTRICT c, u64 e\)\{|SWR_FN\((F_[0-9A-F]+)\))\s*$")   # codegen.py's head: SWR_FN, or the older form
 moved = {}   # name -> (definition text, prototypes of its chunk)
 names = sorted(os.listdir(a.generated))
 for name in names:
@@ -41,11 +41,12 @@ for name in names:
     keep, i, took = [], 0, 0
     while i < len(lines):
         m = head.match(lines[i])
-        if m and m.group(1) in rank:
+        fn = m and (m.group(1) or m.group(2))
+        if fn and fn in rank:
             j = i
             while lines[j] != "}":
                 j += 1
-            moved[m.group(1)] = ("\n".join(lines[i:j + 1]), protos)
+            moved[fn] = ("\n".join(lines[i:j + 1]), protos)
             i = j + 1; took += 1
             continue
         keep.append(lines[i]); i += 1

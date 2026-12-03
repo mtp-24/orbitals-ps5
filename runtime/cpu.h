@@ -19,14 +19,19 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 typedef int8_t i8; typedef int16_t i16; typedef int32_t i32; typedef int64_t i64;
 typedef float f32; typedef double f64;
 
-/* prologue of every generated function. on gcc/clang guest memory comes in as a restrict param so stores through
-   it can't alias c->x (restrict on a local doesn't do anything). tcc gets the plain version */
+/* prologue of every generated function (codegen.emit_function). on gcc/clang guest memory comes in as a restrict param
+   so stores through it can't alias c->x and the guest registers stay in host registers across them (restrict on a local
+   doesn't do anything; restrict on c alone doesn't either, M is loaded from c). The body is always inlined into the
+   GuestFn, so there is one symbol per function (prof_ps5.c, the entry table). The empty asm takes M: it escapes, so a
+   call (another lifted function, a helper, the runtime) may still read and write guest memory. Without it the compiler
+   may assume a call leaves guest memory alone, and forward a stored value across it (tests/test_lift_alias.py).
+   A loop that only reads guest memory still needs CBAR() on its backward branch (codegen.py). tcc gets the plain version */
 #if defined(__TINYC__)
 #define SWR_FN(n) void n(CPU* c, u64 e){ u8* const M=c->mem;
 #else
-#define SWR_FN(n) static void n##_b(CPU* __restrict__ c, u8* __restrict__ M, u64 e); \
+#define SWR_FN(n) static inline __attribute__((always_inline)) void n##_b(CPU* __restrict__ c, u8* __restrict__ M, u64 e); \
   void n(CPU* __restrict__ c, u64 e){ n##_b(c,c->mem,e); } \
-  static void n##_b(CPU* __restrict__ c, u8* __restrict__ M, u64 e){
+  static inline __attribute__((always_inline)) void n##_b(CPU* __restrict__ c, u8* __restrict__ M, u64 e){ __asm__("" : : "r"(M));
 #endif
 #if defined(__TINYC__)
 #define RESTRICT
