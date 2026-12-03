@@ -65,6 +65,7 @@ static BOOL CALLBACK start(PINIT_ONCE o, PVOID p, PVOID *c) {
     vkf_init(); vkf_log_table();
     if (vks_init() || vkpc_init() || vkm_init() || vkt_init() || vka_init(NULL) || vkr_init()) nxrt_die("--gfx vulkan: the backend could not start (see the log)");
     if (g_window && vkp_init(mode)) nxrt_die("--gfx vulkan: no swapchain on the window (see the log)");
+    { extern void vk_bw_probe(void); vk_bw_probe(); }   // NXRT_VK_BW_PROBE=1 (vk_bw_probe.c)
     vks_shot_init();
     dm_gfx_ctl = (dm_gfx_ctl_ops){vks_shot_request, ctl_texdump, ctl_passdump};
     VKLOG("backend up: %s; pool sync %s; the NVN command streams are replayed",
