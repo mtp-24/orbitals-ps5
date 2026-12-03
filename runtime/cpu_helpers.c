@@ -183,12 +183,16 @@ f32 fp_mulx32(f32 a, f32 b){ u32 x,y; memcpy(&x,&a,4); memcpy(&y,&b,4);
 f64 fp_mulx64(f64 a, f64 b){ u64 x,y; memcpy(&x,&a,8); memcpy(&y,&b,8);
   if((!(x<<1) && (y<<1)==0xFFE0000000000000ull) || (!(y<<1) && (x<<1)==0xFFE0000000000000ull)) return ((x^y)>>63)? -2.0 : 2.0; return a*b; }
 
-/* ---- recip estimates, straight from the ARM ARM (RecipEstimate / RecipSqrtEstimate) ---- */
-static u32 recip_est(u32 a){ /* a in [256,511] */ a=a*2+1; u32 b=(1u<<19)/a; return (b+1)>>1; }
-
-static u32 rsqrt_est(u32 a){ /* a in [128,511] */
-  if(a<256) a=a*2+1; else { a=(a>>1)<<1; a=(a+1)*2; }
-  u32 b=512; while(a*(b+1)*(b+1) < (1u<<28)) b++; return (b+1)>>1; }
+/* ---- recip estimates (RecipEstimate / RecipSqrtEstimate of the ARM ARM), from tables ----
+   The tables are the ARM ARM's formulas evaluated for every input they are called with (ps5 profile: the root search below,
+   up to ~500 rounds a lane, was 2.8 % of the game thread). The formulas, which made them:
+     recip_est(a), a in [256,511]: a=a*2+1; b=(1<<19)/a; return (b+1)>>1;
+     rsqrt_est(a), a in [128,511]: if(a<256) a=a*2+1; else { a=(a>>1)<<1; a=(a+1)*2; }
+                                   b=512; while(a*(b+1)*(b+1) < (1<<28)) b++; return (b+1)>>1;
+   tests/test_fp_estimates.c checks each entry against them. */
+#include "fp_est_tables.h"
+static inline u32 recip_est(u32 a){ return k_recip_est[a-256]; }   /* a in [256,511] */
+static inline u32 rsqrt_est(u32 a){ return k_rsqrt_est[a-128]; }   /* a in [128,511] */
 
 /* FPRecipEstimate / FPRSqrtEstimate, f32 and f64, assumes RN and no FZ */
 static u64 recpe_bits(u64 op, int N){
