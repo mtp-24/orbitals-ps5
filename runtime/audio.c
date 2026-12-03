@@ -219,7 +219,9 @@ static void av_delay(float* queue,const float* mix,unsigned frames,unsigned nc,u
   tq+= ((double)queued-tq)*.05;
   if(raw && !said){ said=1; LOG("audio: the sound waits %.1f ms for its pictures\n",raw/48.0); }
   av_run(&lq,queue,frames,nc,(double)raw>tq? (double)raw-tq : 0);
-  if(mix){ float m[SWR_AUDIO_FRAMES*SWR_AQ_MAX_CHANNELS]; memcpy(m,mix,(size_t)frames*nc*sizeof(float));
+  if(mix || lm.on){   /* with no stream open the line runs on silence: what it still holds plays out, and nothing old waits for the next stream */
+    float m[SWR_AUDIO_FRAMES*SWR_AQ_MAX_CHANNELS];
+    if(mix) memcpy(m,mix,(size_t)frames*nc*sizeof(float)); else memset(m,0,(size_t)frames*nc*sizeof(float));
     av_run(&lm,m,frames,nc,(double)raw);
     for(unsigned i=0;i<frames*nc;i++) queue[i]+=m[i]; }
 #else
