@@ -19,14 +19,14 @@ void dm_guest_write_prepare(void *addr, size_t len);
 
 // ---------- Switches ----------
 typedef struct { char name[32]; int v; } sw_t;
-static sw_t g_sw[64]; static volatile LONG g_nsw; static SRWLOCK g_swl = SRWLOCK_INIT;
+static sw_t g_sw[128]; static volatile LONG g_nsw; static SRWLOCK g_swl = SRWLOCK_INIT;   // (56 names in use on 2026-12-04; past the end a switch keeps its default)
 static sw_t *sw_find(const char *name) { for (LONG i = 0; i < g_nsw; i++) if (!strcmp(g_sw[i].name, name)) return &g_sw[i]; return NULL; }
 int vkc_int(const char *name, int def) {
     sw_t *s = sw_find(name);
     if (s) return s->v;
     AcquireSRWLockExclusive(&g_swl);
     s = sw_find(name);
-    if (!s && g_nsw < 64) { char e[64] = "NXRT_VK_"; size_t n = strlen(e); for (const char *p = name; *p && n < 62; p++) e[n++] = (char)toupper((unsigned char)*p); e[n] = 0;
+    if (!s && g_nsw < 128) { char e[64] = "NXRT_VK_"; size_t n = strlen(e); for (const char *p = name; *p && n < 62; p++) e[n++] = (char)toupper((unsigned char)*p); e[n] = 0;
         const char *v = getenv(e); sw_t *x = &g_sw[g_nsw]; snprintf(x->name, sizeof x->name, "%s", name); x->v = v ? atoi(v) : def; s = x; InterlockedIncrement(&g_nsw); }
     ReleaseSRWLockExclusive(&g_swl);
     return s ? s->v : def;

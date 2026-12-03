@@ -703,6 +703,7 @@ typedef struct { uint64_t lo, hi, base; VkBuffer buf; uint32_t gen; } rc_t;
 enum { RC_N = 512 };
 static int g_rc_on = -1;
 static uint64_t s_rc_hit;
+uint64_t vkm_use_range_hits(void) { return s_rc_hit; }   // (the log's memory uses line)
 static inline unsigned rc_slot(uint64_t a) { return (unsigned)((a >> 12) ^ (a >> 21)) & (RC_N - 1); }
 static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     if (g_rc_on < 0) g_rc_on = vkc_int("use_range", 1);

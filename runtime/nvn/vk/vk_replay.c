@@ -793,6 +793,26 @@ static VkSampler samp_get_m(int sid) {
     if (g_vkt_reg_gen == gen) { g_smemo[i].key = (uint32_t)sid; g_smemo[i].sub = g_memo_sub; g_smemo[i].gen = gen; g_smemo[i].s = s; }
     return s;
 }
+// The comparison mode of sampler sid and, when asked (twin), its copy without comparison (plain_nocmp), kept per submission as samp_get_m keeps the sampler:
+// write_set_'s check read the registration under the texture lock for every depth or plain binding of every draw (vkt_samp_copy, 1.1 % of the translation
+// thread on the PS5, 2026-12-04). NXRT_VK_CMP_MEMO=0: read every time
+typedef struct { uint32_t key, sub; LONG gen; int8_t cmp, has_twin; VkSampler twin; } cmp_memo_e;
+static cmp_memo_e g_cmemo[2048];
+static int samp_cmp(int sid, VkSampler *twin) {   // 1 when the sampler compares; *twin: its copy without comparison (VK_NULL_HANDLE when it does not compare or none was made)
+    static int on = -1; if (on < 0) on = vkc_int("cmp_memo", 1);
+    LONG gen = g_vkt_reg_gen; cmp_memo_e *e = on && sid > 0 ? &g_cmemo[((uint32_t)sid * 2654435761u) >> 21] : NULL;
+    int cur = e && e->key == (uint32_t)sid && e->sub == g_memo_sub && e->gen == gen;
+    if (cur && (!twin || e->has_twin)) { if (twin) *twin = e->twin; return e->cmp; }
+    samp_par sp; int cmp = sid > 0 && vkt_samp_copy(sid, &sp) && sp.cmp_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE;
+    VkSampler s2 = VK_NULL_HANDLE;
+    if (twin && cmp) { samp_par q = sp; q.cmp_mode = NVN_COMPARE_MODE_NONE; s2 = vkt_sampler(&q); }
+    if (twin) *twin = s2;
+    if (e && g_vkt_reg_gen == gen) {
+        if (!cur) { e->key = (uint32_t)sid; e->sub = g_memo_sub; e->gen = gen; e->has_twin = 0; }
+        e->cmp = (int8_t)cmp; if (twin) { e->has_twin = 1; e->twin = s2; }
+    }
+    return cmp;
+}
 static VkImageView img_view(int tid, const vks_bind *b) {   // a storage image: one level, identity swizzle, a format storage allows
     vkt_reg r;
     if (tid <= 0 || !vkt_reg_copy(tid, &r) || r.gone || r.t.d.target == NVN_TEXTURE_TARGET_BUFFER) return VK_NULL_HANDLE;
@@ -902,25 +922,49 @@ static void tbuf_dump(const vkt_reg *r, const vkf_info *fi, uint64_t n, int writ
     seen[i].n++; seen[i].last = t;
     VKLOG("tbuf dump %s: guest %#llx, %llu bytes, %s, t=%.2f s", p, (unsigned long long)(uintptr_t)r->t.mem, (unsigned long long)n, fi->name, (t - t0) / 1e9);
 }
-static VkBufferView tbuf_view(int tid, int ct, int writable) {   // a texel buffer view over the pool mirror, in the shader's numeric class when the bits allow
-    vkt_reg r;
-    if (tid <= 0 || !vkt_reg_copy(tid, &r) || r.gone || r.t.d.target != NVN_TEXTURE_TARGET_BUFFER || !r.t.mem) return VK_NULL_HANDLE;
-    const vkf_info *fi = tbuf_fi(&r, ct);
-    if (!fi || !fi->vk || fi->conv != VKF_COPY) { RED_ONCE(33, "buffer texture format %#x has no texel buffer format", r.t.d.format); return VK_NULL_HANDLE; }
-    if (writable && !(fmt_features(fi->vk, 1) & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)) return VK_NULL_HANDLE;
-    uint64_t n = (uint64_t)r.t.d.width * fi->bpb; if (!n) return VK_NULL_HANDLE;
+// What a texel buffer binding takes from the texture's registration: the guest range and the view's format. 0: nothing to bind
+static int tbuf_reg(int tid, int ct, int writable, vkt_reg *r, const vkf_info **fi_out, uint64_t *n_out) {
+    if (tid <= 0 || !vkt_reg_copy(tid, r) || r->gone || r->t.d.target != NVN_TEXTURE_TARGET_BUFFER || !r->t.mem) return 0;
+    const vkf_info *fi = tbuf_fi(r, ct);
+    if (!fi || !fi->vk || fi->conv != VKF_COPY) { RED_ONCE(33, "buffer texture format %#x has no texel buffer format", r->t.d.format); return 0; }
+    if (writable && !(fmt_features(fi->vk, 1) & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)) return 0;
+    uint64_t n = (uint64_t)r->t.d.width * fi->bpb; if (!n) return 0;
     if (n / fi->bpb > g_vk.props.limits.maxTexelBufferElements) n = (uint64_t)g_vk.props.limits.maxTexelBufferElements * fi->bpb;
+    *fi_out = fi; *n_out = n; return 1;
+}
+// tbuf_reg's answer per submission, as tex_view_m (the registration is the same until the game registers or releases something, g_vkt_reg_gen): it took the texture
+// lock, the format lookups and the feature map every time. Only the registration's part: the memory use, the view and the write-back stay per binding.
+// NXRT_VK_TBUF_MEMO=0: every time
+typedef struct { uint32_t tid, sub; LONG gen; int8_t ct, wr, ok; const vkf_info *fi; uint64_t mem, n; } tbuf_memo_e;
+static tbuf_memo_e g_tbmemo[1024];
+static VkBufferView tbuf_view(int tid, int ct, int writable) {   // a texel buffer view over the pool mirror, in the shader's numeric class when the bits allow
+    static int on = -1; if (on < 0) on = vkc_int("tbuf_memo", 1);
+    vkt_reg r; const vkf_info *fi = NULL; uint64_t n = 0, mem;
+    if (on && tid > 0 && !g_tbd_key) {   // (the texel dump needs the registration)
+        LONG gen = g_vkt_reg_gen; tbuf_memo_e *e = &g_tbmemo[(((uint32_t)tid * 2654435761u) ^ (uint32_t)(ct * 31 + writable)) >> 22];
+        if (!(e->tid == (uint32_t)tid && e->ct == (int8_t)ct && e->wr == (int8_t)writable && e->sub == g_memo_sub && e->gen == gen)) {
+            int ok = tbuf_reg(tid, ct, writable, &r, &fi, &n);
+            if (g_vkt_reg_gen != gen) { if (!ok) return VK_NULL_HANDLE; mem = (uint64_t)(uintptr_t)r.t.mem; goto have; }
+            *e = (tbuf_memo_e){(uint32_t)tid, g_memo_sub, gen, (int8_t)ct, (int8_t)writable, (int8_t)ok, fi, ok ? (uint64_t)(uintptr_t)r.t.mem : 0, n};
+        }
+        if (!e->ok) return VK_NULL_HANDLE;
+        fi = e->fi; n = e->n; mem = e->mem;
+    } else {
+        if (!tbuf_reg(tid, ct, writable, &r, &fi, &n)) return VK_NULL_HANDLE;
+        mem = (uint64_t)(uintptr_t)r.t.mem;
+    }
+have:;
     VkBuffer b; VkDeviceSize o;
-    if (!vkm_use((uint64_t)(uintptr_t)r.t.mem, n, &b, &o)) return VK_NULL_HANDLE;
+    if (!vkm_use(mem, n, &b, &o)) return VK_NULL_HANDLE;
     VkDeviceSize alignment = texel_alignment(fi->vbpb);
     if (o % alignment) { RED_ONCE(34, "buffer texture %s at an offset Vulkan cannot view (%#llx, alignment %llu)", fi->name, (unsigned long long)o, (unsigned long long)alignment); return VK_NULL_HANDLE; }
     if (o % g_vk.props.limits.minTexelBufferOffsetAlignment)
         PD("  texel buffer tid=%d offset=%#llx uses alignment %llu (%s)", tid, (unsigned long long)o, (unsigned long long)alignment, fi->name);
     VkBufferView v = bv_get(b, fi->vk, o, n);
-    if (v && writable) wb_add((uint64_t)(uintptr_t)r.t.mem, n);
+    if (v && writable) wb_add(mem, n);
     if (g_tbd_key) tbuf_dump(&r, fi, n, writable);
     PD("  texel view tid=%d guest=%#llx bytes=%llu format=%s access=%s bound=%d", tid,
-       (unsigned long long)(uintptr_t)r.t.mem, (unsigned long long)n, fi->name, writable ? "storage" : "uniform", v != VK_NULL_HANDLE);
+       (unsigned long long)mem, (unsigned long long)n, fi->name, writable ? "storage" : "uniform", v != VK_NULL_HANDLE);
     return v;
 }
 static int c0_ssbo_base(int st) { return st == 0 ? DMSH_C0_SSBO_VS : st == 1 ? DMSH_C0_SSBO_PS : st == 2 ? DMSH_C0_SSBO_GS : st == 5 ? DMSH_C0_SSBO_CS : -1; }
@@ -1262,7 +1306,7 @@ static VkDescriptorSet write_set_(const vks_shader *sh, int st, int *swrites) {
                 if (note) vsnote("t%u id%d %s%ux%u ", b->binding, tid, im ? "" : "null ", im ? im->w : 0, im ? im->h : 0);
                 if (!o->imageView) o->imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 if ((b->dref || b->plain) && o->imageView) {   // the shader's depth comparison against what is bound: Vulkan leaves a mismatch undefined
-                    samp_par sp_; int cmp = sid > 0 && vkt_samp_copy(sid, &sp_) && sp_.cmp_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE;
+                    int cmp = samp_cmp(sid, NULL);
                     int dview = im ? (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 : 1;   // no image: the depth-compare view of dcmp_view
                     const char *why = b->dref && !dview ? "a depth comparison on a colour image" : b->dref && !cmp ? "a depth comparison with a sampler that does not compare" :
                                       b->plain && cmp ? "a sample without comparison through a comparing sampler" : NULL;
@@ -1270,12 +1314,13 @@ static VkDescriptorSet write_set_(const vks_shader *sh, int st, int *swrites) {
                     // In Vulkan a comparing sampler under a plain OpImageSample is undefined; on NVIDIA it is the suspect of the GPU freeze (docs/PLAN_NEXT.md 5b).
                     // Such a binding gets the same sampler without comparison. gamectl set plain_nocmp 0 (NXRT_VK_PLAIN_NOCMP=0): the comparing sampler, as before
                     int nocmp = 0;
-                    if (b->plain && !b->dref && cmp && vkc_int("plain_nocmp", 1)) { samp_par q = sp_; q.cmp_mode = NVN_COMPARE_MODE_NONE; VkSampler s2 = vkt_sampler(&q); if (s2) { o->sampler = s2; nocmp = 1; g_st.plain_nocmp++; } }
-                    static uint64_t seen[512]; static int nseen; uint64_t sk = 1469598103934665603ull;   // once per shader, binding and kind
-                    for (const char *c = sh->key; *c; c++) sk = (sk ^ (uint8_t)*c) * 1099511628211ull;
-                    sk = (sk ^ b->binding) * 1099511628211ull; sk = (sk ^ (uintptr_t)why) * 1099511628211ull;
-                    int fresh = why != NULL; for (int k = 0; fresh && k < nseen; k++) if (seen[k] == sk) fresh = 0;
-                    if (fresh && nseen < 512) seen[nseen++] = sk; else fresh = 0;
+                    if (b->plain && !b->dref && cmp && vkc_int("plain_nocmp", 1)) { VkSampler s2; samp_cmp(sid, &s2); if (s2) { o->sampler = s2; nocmp = 1; g_st.plain_nocmp++; } }
+                    static uint64_t seen[512]; static int nseen; int fresh = 0;   // once per shader, binding and kind (the key hashed only for a mismatch)
+                    if (why) { uint64_t sk = 1469598103934665603ull;
+                        for (const char *c = sh->key; *c; c++) sk = (sk ^ (uint8_t)*c) * 1099511628211ull;
+                        sk = (sk ^ b->binding) * 1099511628211ull; sk = (sk ^ (uintptr_t)why) * 1099511628211ull;
+                        fresh = 1; for (int k = 0; fresh && k < nseen; k++) if (seen[k] == sk) fresh = 0;
+                        if (fresh && nseen < 512) seen[nseen++] = sk; else fresh = 0; }
                     if (fresh) {
                         VKLOG("descriptor mismatch: shader %s binding %u (%s%s): %s; texture ID %d ser%llu %s %ux%u, sampler ID %d%s", sh->key, b->binding, b->dref ? "compare" : "", b->dref && b->plain ? " and plain" : b->plain ? "plain" : "",
                               why, tid, im ? (unsigned long long)im->serial : 0ull, im ? im->fi->name : "(depth view)", im ? im->w : 0, im ? im->h : 0, sid, nocmp ? " (bound without comparison)" : ""); }
@@ -2811,10 +2856,10 @@ void vkr_frame(uint64_t frame) {
           (double)(s.clears - prev.clears) / df, (double)(s.tex_copies - prev.tex_copies) / df, (double)(s.copies + s.updates + s.fills - prev.copies - prev.updates - prev.fills) / df,
           (double)(s.desc_sets - prev.desc_sets) / df, (double)(s.writebacks - prev.writebacks) / df, (unsigned long long)ps.graphics, (unsigned long long)ps.compute,
           ps.create_ns / 1e6, ps.max_ns / 1e6, (unsigned long long)shl, (unsigned long long)shf);
-    { static uint64_t pv, pset, pskip, preu, pna, puc, puh, pus, pbind; uint64_t vkm_wb_noaccess_bytes(void); uint64_t na = vkm_wb_noaccess_bytes();
-      void vkm_use_counts(uint64_t *, uint64_t *, uint64_t *); uint64_t uc_, uh_, us_; vkm_use_counts(&uc_, &uh_, &us_);
-      if (SUM) VKLOG("replay calls per frame: dynamic state groups set %.1f, already set %.1f (dyn_dedupe); buffer views made %.1f; descriptor sets reused %.1f (set_reuse); write-backs into CPU_NO_ACCESS pools %.0f KB; memory uses %.0f (fast %.0f, synced %.0f); redundant descriptor binds skipped %.1f",
-          (double)(c.n_ds_set - pset) / df, (double)(c.n_ds_skip - pskip) / df, (double)(c.n_bview - pv) / df, (double)(c.n_set_reused - preu) / df, (double)(na - pna) / 1024.0 / df, (double)(uc_ - puc) / df, (double)(uh_ - puh) / df, (double)(us_ - pus) / df, (double)(c.n_dup_set_binds - pbind) / df); puc = uc_; puh = uh_; pus = us_; pv = c.n_bview; pset = c.n_ds_set; pskip = c.n_ds_skip; preu = c.n_set_reused; pna = na; pbind = c.n_dup_set_binds; }
+    { static uint64_t pv, pset, pskip, preu, pna, puc, puh, pus, pbind, prc; uint64_t vkm_wb_noaccess_bytes(void); uint64_t na = vkm_wb_noaccess_bytes();
+      void vkm_use_counts(uint64_t *, uint64_t *, uint64_t *); uint64_t uc_, uh_, us_; vkm_use_counts(&uc_, &uh_, &us_); uint64_t vkm_use_range_hits(void); uint64_t rc_ = vkm_use_range_hits();
+      if (SUM) VKLOG("replay calls per frame: dynamic state groups set %.1f, already set %.1f (dyn_dedupe); buffer views made %.1f; descriptor sets reused %.1f (set_reuse); write-backs into CPU_NO_ACCESS pools %.0f KB; memory uses %.0f (fast %.0f, of them by range %.0f; synced %.0f); redundant descriptor binds skipped %.1f",
+          (double)(c.n_ds_set - pset) / df, (double)(c.n_ds_skip - pskip) / df, (double)(c.n_bview - pv) / df, (double)(c.n_set_reused - preu) / df, (double)(na - pna) / 1024.0 / df, (double)(uc_ - puc) / df, (double)(uh_ - puh) / df, (double)(rc_ - prc) / df, (double)(us_ - pus) / df, (double)(c.n_dup_set_binds - pbind) / df); puc = uc_; puh = uh_; pus = us_; prc = rc_; pv = c.n_bview; pset = c.n_ds_set; pskip = c.n_ds_skip; preu = c.n_set_reused; pna = na; pbind = c.n_dup_set_binds; }
     { static uint64_t cy0, ns0; if (SUM) VKLOG("replay command walks per frame: %.2f M TSC cycles on the CPU, %.2f ms", (double)(c.exec_cyc - cy0) / 1e6 / df, (double)(c.exec_ns - ns0) / 1e6 / df);
       cy0 = c.exec_cyc; ns0 = c.exec_ns; }
     { static uint64_t u0, u1; if (SUM && c.rt_unbind_kept - u0) VKLOG("target unbinds per frame: %.1f left the pass open (rt_unbind_keep), %.1f made real later", (double)(c.rt_unbind_kept - u0) / df, (double)(c.rt_unbind_real - u1) / df); u0 = c.rt_unbind_kept; u1 = c.rt_unbind_real; }
