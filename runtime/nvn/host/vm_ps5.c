@@ -107,7 +107,7 @@ static int gpu_pieces(uintptr_t x, uintptr_t hi, Piece* out, int wait){
     unsigned s=atomic_load_explicit(&g_gseq,memory_order_acquire);
     if(s&1){   /* a few yields, then 20 us sleeps: the writer can be below this thread, and a yield on the console gives way only to its own priority or higher */
       if(wait){ if(tries<64) sched_yield(); else { struct timespec ts={0,20000}; nanosleep(&ts,NULL); } }
-      else for(int k=0;k<32<<tries && k<1024;k++) __builtin_ia32_pause();   /* the page-fault path: a short spin, longer each try, so a rebuild of the union (the whole table) is usually over before it gives up */
+      else if(tries<7) for(int k=0;k<32<<tries && k<1024;k++) __builtin_ia32_pause();   /* the page-fault path: a short spin, longer each try, so a rebuild of the union (the whole table) is usually over before it gives up */
       continue; }
     unsigned n=atomic_load_explicit(&g_ngpu,memory_order_relaxed), i=gpu_first(x,n); int k=0;
     for(;i<n && k<PIECES;i++){ uintptr_t l=atomic_load_explicit(&g_glo[i],memory_order_relaxed); if(l>=hi) break;

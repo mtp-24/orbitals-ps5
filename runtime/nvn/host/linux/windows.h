@@ -264,7 +264,7 @@ static inline int swr_prot_(DWORD p){ return p==PAGE_NOACCESS? PROT_NONE : p==PA
 #ifdef __PS5__
 /* host/vm_ps5.c: keeps the GPU's access where guest memory is shared with it (an imported pool, vk_mem.c) */
 BOOL swr_ps5_virtual_protect(LPVOID a, SIZE_T n, DWORD prot);
-int swr_ps5_gpu_range(void* a, size_t n, int shared);   /* shared 1, or 2 (may overlap one there): add an owner; 0 removes one. 0: refused, not shared */
+int swr_ps5_gpu_range(void* a, size_t n, int shared);   /* shared 1, or 2 (may overlap any there): add an owner; 0 removes one. 0: refused, not shared */
 static inline BOOL VirtualProtect(LPVOID a, SIZE_T n, DWORD prot, DWORD* old){ if(old) *old=PAGE_READWRITE; return swr_ps5_virtual_protect(a,n,prot); }
 #else
 static inline BOOL VirtualProtect(LPVOID a, SIZE_T n, DWORD prot, DWORD* old){ if(old) *old=PAGE_READWRITE; return mprotect((void*)((uintptr_t)a&~(uintptr_t)4095),n+((uintptr_t)a&4095),swr_prot_(prot))==0; }
