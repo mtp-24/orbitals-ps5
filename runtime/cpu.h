@@ -187,6 +187,52 @@ SWR_INLINE void logic64(CPU* c, u64 r){ c->n=(u32)(r>>63); c->z=r==0; c->cf=0; c
 
 SWR_INLINE void logic32(CPU* c, u32 r){ c->n=r>>31; c->z=r==0; c->cf=0; c->vf=0; }
 
+/* ---- the flags of a lifted function (codegen.emit_function) ----
+   A lifted function that sets or reads NZCV keeps it in a local NZCV F_, not in c->n/z/cf/vf: the helpers below are the
+   ones above on F_, the same expressions, so the results are the same bits. F_ is loaded from the CPU at entry (any entry:
+   the first address or one of the dispatch's, D_), stored back (FL_ST) before anything outside the function body can see
+   the flags (a call, a tail call, a return, svc, brk, undef, swr_mrs/swr_msr, wfe, the dispatch's default) and loaded
+   again (FL_LD) after anything that comes back and may have changed them. F_'s address never leaves the function, so the
+   compiler keeps the flags in registers and drops the loads and stores it can prove dead */
+typedef struct NZCV { u32 n, z, cf, vf; } NZCV;
+#define FL_INIT() NZCV F_={c->n,c->z,c->cf,c->vf}
+#define FL_ST() (c->n=F_.n, c->z=F_.z, c->cf=F_.cf, c->vf=F_.vf)
+#define FL_LD() (F_.n=c->n, F_.z=c->z, F_.cf=c->cf, F_.vf=c->vf)
+
+SWR_INLINE int cond_ok_f(const NZCV* f, u32 cond){
+  int r;
+  switch(cond>>1){
+    case 0: r=f->z; break; case 1: r=f->cf; break; case 2: r=f->n; break; case 3: r=f->vf; break;
+    case 4: r=f->cf && !f->z; break; case 5: r=f->n==f->vf; break; case 6: r=!f->z && f->n==f->vf; break;
+    default: return 1;
+  }
+  return (cond&1)? !r : r;
+}
+
+SWR_INLINE void set_nzcv_f(NZCV* f, u32 v){ f->n=(v>>3)&1; f->z=(v>>2)&1; f->cf=(v>>1)&1; f->vf=v&1; }
+
+SWR_INLINE u32 get_nzcv_f(const NZCV* f){ return (f->n<<31)|(f->z<<30)|(f->cf<<29)|(f->vf<<28); }
+
+SWR_INLINE u64 adds64_f(NZCV* f, u64 a, u64 b, u32 cin){
+  u64 r=a+b+cin; f->n=(u32)(r>>63); f->z=r==0; f->cf= cin? r<=a : r<a; f->vf=(u32)(((~(a^b))&(a^r))>>63); return r; }
+
+SWR_INLINE u32 adds32_f(NZCV* f, u32 a, u32 b, u32 cin){
+  u32 r=a+b+cin; f->n=r>>31; f->z=r==0; f->cf= cin? r<=a : r<a; f->vf=((~(a^b))&(a^r))>>31; return r; }
+
+SWR_INLINE u64 subs64_f(NZCV* f, u64 a, u64 b){
+  u64 r=a-b; f->n=(u32)(r>>63); f->z=r==0; f->cf=a>=b; f->vf=(u32)(((a^b)&(a^r))>>63); return r; }
+
+SWR_INLINE u32 subs32_f(NZCV* f, u32 a, u32 b){
+  u32 r=a-b; f->n=r>>31; f->z=r==0; f->cf=a>=b; f->vf=((a^b)&(a^r))>>31; return r; }
+
+SWR_INLINE u64 sbcs64_f(NZCV* f, u64 a, u64 b, u32 cin){ return adds64_f(f,a,~b,cin); }
+
+SWR_INLINE u32 sbcs32_f(NZCV* f, u32 a, u32 b, u32 cin){ return adds32_f(f,a,~b,cin); }
+
+SWR_INLINE void logic64_f(NZCV* f, u64 r){ f->n=(u32)(r>>63); f->z=r==0; f->cf=0; f->vf=0; }
+
+SWR_INLINE void logic32_f(NZCV* f, u32 r){ f->n=r>>31; f->z=r==0; f->cf=0; f->vf=0; }
+
 /* ---- shifts ---- */
 SWR_INLINE u64 ror64(u64 x, u32 s){ s&=63; return s? (x>>s)|(x<<(64-s)) : x; }
 
@@ -529,6 +575,10 @@ SWR_INLINE void v_f3_64(CPU* c, unsigned d, unsigned n, unsigned m, int op){   /
 SWR_INLINE void fcmp_(CPU* c, f64 a, f64 b){
   if(a<b){ c->n=1; c->z=0; c->cf=0; c->vf=0; } else if(a==b){ c->n=0; c->z=1; c->cf=1; c->vf=0; }
   else if(a>b){ c->n=0; c->z=0; c->cf=1; c->vf=0; } else { c->n=0; c->z=0; c->cf=1; c->vf=1; } }
+
+SWR_INLINE void fcmp__f(NZCV* f, f64 a, f64 b){
+  if(a<b){ f->n=1; f->z=0; f->cf=0; f->vf=0; } else if(a==b){ f->n=0; f->z=1; f->cf=1; f->vf=0; }
+  else if(a>b){ f->n=0; f->z=0; f->cf=1; f->vf=0; } else { f->n=0; f->z=0; f->cf=1; f->vf=1; } }
 
 SWR_INLINE i32 fcvtzs32(f64 x){ if(x!=x) return 0; if(x>=2147483648.0) return 0x7FFFFFFF; if(x<=-2147483649.0) return (i32)0x80000000u; return (i32)x; }
 

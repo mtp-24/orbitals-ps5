@@ -8,7 +8,7 @@ codegen: analysis -> C.
   - fallback interpreter from the same a64.py templates
   - output split into chunks so they compile in parallel
 """
-import array, bisect, sys
+import array, bisect, re, sys
 from pathlib import Path
 import a64
 from a64 import lit, TABLE
@@ -260,19 +260,78 @@ class Program:
 
 
 # ======================================================================= emit
-def fix_undef(code, pc, w):
+def fix_undef(code, pc, w, st='', ld=''):
     if 'UNDEF()' not in code: return code
-    return code.replace('UNDEF()', 'c->rt->undef(c,%s,%s)' % (lit(pc), lit(w)))
+    call = 'c->rt->undef(c,%s,%s)' % (lit(pc), lit(w))
+    if st or ld: call = '(%s%s%s)' % ('FL_ST(), ' if st else '', call, ', FL_LD()' if ld else '')
+    return code.replace('UNDEF()', call)
 
 
-def emit_function(prog, f, funcs):
+# NZCV in a local of the lifted function (cpu.h NZCV F_, FL_INIT, FL_ST, FL_LD). An instruction's C goes one of three ways:
+#   - it touches the flags only through these helpers and c->n/z/cf/vf: rewritten to work on F_ (cpu.h *_f);
+#   - it passes c to something else: kept as it is, on the CPU's flags, with F_ stored before it and loaded after,
+#     unless that something is known not to touch the flags (_FLAG_FREE: cpu.h and cpu_helpers.c, where nothing reads or
+#     writes c->n/z/cf/vf but fp_cmp*, swr_mrs and swr_msr; swr_simd included);
+#   - neither: unchanged.
+_FLAG_FIELD = re.compile(r'\bc->(n|z|cf|vf)\b')
+_FLAG_CALL = re.compile(r'\b(adds64|adds32|subs64|subs32|sbcs64|sbcs32|logic64|logic32|fcmp_|set_nzcv|cond_ok)\(c,')
+_FLAG_GET = re.compile(r'\bget_nzcv\(c\)')
+_FLAG_FREE = re.compile(r'\b(swr_simd|v_qdmulh16|v_fmla32|v_f3_32|v_f3_64|ldx|stx|ldxp|stxp)\(c,')
+_BARE_C = re.compile(r'\bc\b(?!->)|\bc->rt->')
+# what an instruction on F_ does to it: the helpers that set all four flags, reads of single flags, and the rest
+_FL_KILL = re.compile(r'\b(adds64|adds32|subs64|subs32|sbcs64|sbcs32|logic64|logic32|fcmp_|set_nzcv)_f\(&F_,')
+_FL_READ_ALL = re.compile(r'\b(cond_ok_f|get_nzcv_f)\(&F_')
+_FL_FIELD = re.compile(r'\bF_\.(n|z|cf|vf)\b(\s*=(?!=))?')
+_FL_BIT = {'n': 1, 'z': 2, 'cf': 4, 'vf': 8}
+FL_ALL = 15
+# where F_ is stored: False keeps only the stores the sync points and exits need (no eager or edge stores below); the
+# results are the same bits either way. tests/a64/flags_diff.py runs both
+NZCV_PLACE = True
+
+
+def flags_local(code):
+    """(C on F_, True) when code touches the flags only in the ways F_ handles; (code, False) when it needs the CPU's
+    flags (stored before, loaded after); (code, None) when it has nothing to do with the flags"""
+    rest = _FLAG_FREE.sub('', _FLAG_GET.sub('', _FLAG_CALL.sub('', _FLAG_FIELD.sub('', code))))
+    if _BARE_C.search(rest.replace('UNDEF()', '')): return code, False
+    new = _FLAG_GET.sub('get_nzcv_f(&F_)', _FLAG_CALL.sub(r'\1_f(&F_,', _FLAG_FIELD.sub(r'F_.\1', code)))
+    return new, (True if new != code else None)
+
+
+def flags_effect(code):
+    """(flags read, all four set, any set) of C on F_. In every template the reads come before the writes (a condition,
+    a carry in). All four are set only by one helper call that always runs, or CCMP's 'if(...) helper; else set_nzcv';
+    any other write (RMIF's) counts as a read of all four and no kill"""
+    use = 0; write = False
+    if _FL_READ_ALL.search(code): use = FL_ALL
+    for m in _FL_FIELD.finditer(code):
+        if m.group(2): use = FL_ALL; write = True
+        else: use |= _FL_BIT[m.group(1)]
+    kills = _FL_KILL.findall(code)
+    kill = False
+    if kills:
+        write = True
+        if 'if(' not in code or re.match(r'^if\(.*\) \(?(void\)|fcmp__f)[^;]*; else set_nzcv_f\(&F_,[^;]*\);$', code):
+            kill = True
+        else: use = FL_ALL
+    if write and not kill: use = FL_ALL
+    return use, kill, write
+
+
+def emit_function(prog, f, funcs, nzcv_local=True):
     s = f.addrs; sset = set(s)
     L = f.leaders
     # SWR_FN (cpu.h): guest memory M as a restrict parameter. So that a loop which only reads guest memory still sees
     # other threads' stores (a poll), every backward branch and every jump through D_ is a compiler barrier (CBAR):
     # without one the compiler may hoist the load out of the loop and spin forever (tests/test_lift_alias.py)
-    out = ['SWR_FN(%s)' % f.name]
+    dec = [prog.decode(x) for x in s]
     need_d = len(L) > 1
+    # None: no flag work here (or nzcv_local off, tests/a64/flags_diff.py's reference): the flags stay on the CPU
+    fl = flags_plan(f, s, dec, need_d) if nzcv_local else None
+    idx = {x: i for i, x in enumerate(s)} if fl else None
+    out = ['SWR_FN(%s)' % f.name]
+    if fl:
+        out.append(' FL_INIT();')        # every entry comes through here, the dispatch's (D_) too
     if need_d:
         out.append(' if(UNLIKELY(e!=%s)){ c->pc=e; goto D_; }' % lit(f.start))
     else:
@@ -281,63 +340,246 @@ def emit_function(prog, f, funcs):
         out.append(' goto L_%X;' % f.start)
 
     dyn = getattr(prog, 'dyn_calls', ())
+    # the flags to the CPU before anything outside the function can see them (when F_ was set since the CPU's were last
+    # right), and back after anything that may have changed them comes back (when something reads them before they are set)
+    def st(i): return 'FL_ST(); ' if fl and fl['st'][i] else ''
+    def ld(i): return ' FL_LD();' if fl and fl['ld'][i] else ''
+    def op(i, o): return fl['code'][i] if fl and isinstance(o, str) and i in fl['code'] else o
 
-    def tail(t):
-        if t in funcs and t not in dyn: return '{ %s(c,%s); return; }' % (funcs[t].name, lit(t))
-        return '{ CALLDYN(%s); return; }' % lit(t)
+    def tail(t, sti=''):
+        if t in funcs and t not in dyn: return '{ %s%s(c,%s); return; }' % (sti, funcs[t].name, lit(t))
+        return '{ %sCALLDYN(%s); return; }' % (sti, lit(t))
 
-    def call(t):
-        if t in funcs and t not in dyn: return '%s(c,%s);' % (funcs[t].name, lit(t))
-        return 'CALLDYN(%s);' % lit(t)
+    def call(t, sti, ldi):
+        if t in funcs and t not in dyn: return '%s%s(c,%s);%s' % (sti, funcs[t].name, lit(t), ldi)
+        return '%sCALLDYN(%s);%s' % (sti, lit(t), ldi)
 
     def local(t, x):   # a branch inside the function: a backward one closes a loop, so it is a barrier (above)
+        if fl and (idx[x], idx[t]) in fl['estore']: return ('{ CBAR(); FL_ST(); goto L_%X; }' if t <= x else '{ FL_ST(); goto L_%X; }') % t
         return ('{ CBAR(); goto L_%X; }' if t <= x else 'goto L_%X;') % t
 
     for i, x in enumerate(s):
         if x in L: out.append('L_%X:' % x)
-        w, r = prog.decode(x)
+        w, r = dec[i]
         nxt = x + 4
+        sto = 'FL_ST(); ' if fl and fl['dout'][i] else ''   # the store of a tail after this instruction
         if w is None or r is None:
-            out.append(' c->pc=%s; c->rt->undef(c,%s,%s); return;' % (lit(x), lit(x), lit(w or 0)))
+            out.append(' %sc->pc=%s; c->rt->undef(c,%s,%s); return;' % (st(i), lit(x), lit(x), lit(w or 0)))
             continue
         if isinstance(r, str):
-            if r: out.append(' ' + fix_undef(r, x, w))
+            if r and not fl: out.append(' ' + fix_undef(r, x, w))
+            elif r:
+                code, k = fl['body'][i]
+                if k is False: out.append(' %s%s%s' % (st(i), fix_undef(code, x, w), ld(i)))   # on the CPU's flags
+                else: out.append(' ' + fix_undef(code, x, w, st(i), ld(i)) + (' FL_ST();' if fl['eager'][i] else ''))
         else:
             k = r[0]
             if k == 'b':
                 t = r[1]
-                out.append(' ' + local(t, x) if t in sset else ' ' + tail(t))
+                out.append(' ' + local(t, x) if t in sset else ' ' + tail(t, sto))
                 continue
             if k == 'bc':
-                cnd, t = r[1], r[2]
+                cnd, t = op(i, r[1]), r[2]
                 if cnd == '1':
-                    out.append(' ' + local(t, x) if t in sset else ' ' + tail(t)); continue
-                out.append(' if(%s) %s' % (cnd, local(t, x) if t in sset else tail(t)))
+                    out.append(' ' + local(t, x) if t in sset else ' ' + tail(t, sto)); continue
+                out.append(' if(%s) %s' % (cnd, local(t, x) if t in sset else tail(t, sto)))
             elif k == 'bl':
                 t = r[1]
-                out.append(' c->x[30]=%s; %s if(UNLIKELY(c->pc!=%s)) return;' % (lit(nxt), call(t), lit(nxt)))
+                # the flags come back before the pc check: on that return the CPU's are the callee's
+                out.append(' c->x[30]=%s; %s if(UNLIKELY(c->pc!=%s)) return;' % (lit(nxt), call(t, st(i), ld(i)), lit(nxt)))
             elif k == 'blr':
-                out.append(' { u64 t_=%s; c->x[30]=%s; CALLDYN(t_); if(UNLIKELY(c->pc!=%s)) return; }' % (r[1], lit(nxt), lit(nxt)))
+                out.append(' { u64 t_=%s; c->x[30]=%s; %sCALLDYN(t_);%s if(UNLIKELY(c->pc!=%s)) return; }' % (r[1], lit(nxt), st(i), ld(i), lit(nxt)))
             elif k == 'br':
-                if need_d: out.append(' CBAR(); c->pc=%s; goto D_;' % r[1])
-                else: out.append(' { u64 t_=%s; CALLDYN(t_); return; }' % r[1])
+                if need_d: out.append(' CBAR(); %sc->pc=%s; goto D_;' % (st(i), r[1]))   # stays in the function, F_ too
+                else: out.append(' { u64 t_=%s; %sCALLDYN(t_); return; }' % (r[1], st(i)))
                 continue
             elif k == 'ret':
-                out.append(' c->pc=%s; return;' % r[1]); continue
+                out.append(' %sc->pc=%s; return;' % (st(i), r[1])); continue
             elif k == 'svc':
-                out.append(' c->pc=%s; c->rt->svc(c,%s);' % (lit(nxt), r[1]))
+                out.append(' c->pc=%s; %sc->rt->svc(c,%s);%s' % (lit(nxt), st(i), r[1], ld(i)))
             elif k == 'brk':
-                out.append(' c->pc=%s; c->rt->brk(c,%s,%s); return;' % (lit(x), lit(x), r[1])); continue
+                out.append(' %sc->pc=%s; c->rt->brk(c,%s,%s); return;' % (st(i), lit(x), lit(x), r[1])); continue
         # fell off the end
         if nxt not in sset or (i + 1 < len(s) and s[i + 1] != nxt):
-            out.append(' ' + tail(nxt))
+            out.append(' ' + tail(nxt, sto))
+        elif fl and (i, i + 1) in fl['estore']:
+            out.append(' FL_ST();')      # on the way into the next instruction only (flags_plan)
     if need_d:
         out.append('D_: switch(c->pc){')
         for x in sorted(L):
             out.append('  case %s: goto L_%X;' % (lit(x), x))
-        out.append('  default: CALLDYN(c->pc); return; }')
+        out.append('  default: CALLDYN(c->pc); return; }')   # F_ is clean here: a BR to D_ stores it first
     out.append('}')
     return '\n'.join(out)
+
+
+def flags_plan(f, s, dec, need_d):
+    """where a function keeping NZCV in F_ stores it to the CPU and loads it back; None to leave the function on the CPU.
+    A sync point is a call (BL, BLR), svc, an instruction kept on the CPU's flags, an undef; an exit is a return, a tail
+    call, brk, an undef that returns, the dispatch's default. F_ is 'dirty' at a point when some path to it from the
+    entry or the last sync point sets F_. Only then can the CPU's flags differ from the guest's: elsewhere the CPU holds
+    the caller's flags or what the callee, svc or handler left, with nothing set since. So a sync point or an exit
+    stores F_ only where it is dirty. F_ is 'live' after a sync point when some path from there reads F_, or reaches a
+    store, before something sets all four: only then is F_ loaded back. Every load and store left out would only have
+    moved the same bits again"""
+    n = len(s)
+    idx = {x: i for i, x in enumerate(s)}
+    body = {}; code = {}
+    use = [0] * n; kill = [False] * n; write = [False] * n
+    sync = [False] * n      # F_ to the CPU before (when dirty), back after (when live)
+    term = [False] * n      # a sync point that leaves the function: it only stores
+    undef = [False] * n     # an undef inside the instruction, taken or not
+    hard = [False] * n      # an undef inside an instruction that works on F_: stored before and loaded after, always
+    to_d = [False] * n      # a BR through the dispatch: stores when dirty, so that every leader is clean from D_
+    tail = [False] * n      # a tail call after the instruction (a branch out, or the end of the code): stores when dirty
+    succ = [[] for _ in range(n)]
+    any_fl = False
+    for i, (w, r) in enumerate(dec):
+        x = s[i]; nxt = x + 4
+        fall = True
+        if w is None or r is None:
+            sync[i] = term[i] = True; fall = False
+        elif isinstance(r, str):
+            if r:
+                c_, k = flags_local(r); body[i] = (c_, k)
+                if k is False: sync[i] = True
+                else:
+                    if k:
+                        any_fl = True
+                        use[i], kill[i], write[i] = flags_effect(c_)
+                    if 'UNDEF()' in r:
+                        undef[i] = True
+                        if k: hard[i] = True; use[i] = FL_ALL; kill[i] = False; write[i] = True
+        else:
+            kd = r[0]
+            for o in r[1:]:
+                if isinstance(o, str):
+                    c_, k = flags_local(o)
+                    if k is False: return None                # a branch operand on the CPU's flags: none in a64.py
+                    if k:
+                        if kd != 'bc': return None                # flags in a target: none in a64.py
+                        any_fl = True; code[i] = c_; use[i] |= flags_effect(c_)[0]
+            if kd == 'b' or (kd == 'bc' and r[1] == '1'):
+                if r[-1] in idx: succ[i].append(idx[r[-1]])
+                else: tail[i] = True
+                fall = False
+            elif kd == 'bc':
+                if r[2] in idx: succ[i].append(idx[r[2]])
+                else: tail[i] = True
+            elif kd in ('bl', 'blr', 'svc'):
+                sync[i] = True
+            elif kd == 'br':
+                if need_d: succ[i].append(n); to_d[i] = True  # n: the dispatch, D_
+                else: sync[i] = term[i] = True
+                fall = False
+            elif kd in ('ret', 'brk'):
+                sync[i] = term[i] = True; fall = False
+        if fall:
+            if nxt not in idx or (i + 1 < n and s[i + 1] != nxt): tail[i] = True
+            else: succ[i].append(i + 1)
+    if not any_fl: return None
+    D = n
+    lead = sorted(idx[x] for x in f.leaders) if need_d else []
+    succ.append(lead)
+    pred = [[] for _ in range(n + 1)]
+    for i in range(n + 1):
+        for j in succ[i]: pred[j].append(i)
+    # a store on a forward edge (estore: (from, to)) into a point that other paths reach clean, for 'if(x) call();':
+    # without it the path that skips the call stays dirty, and so does the rest of the function, every call after it
+    # storing F_ and loading it back. Only where the flags at that point go on to a store before being set (sr) and
+    # never on a backward edge (a loop that sets the flags would store them on every turn)
+    estore = set()
+    # must: every path from this point reaches a store (a sync point, an exit, a BR to the dispatch) before all four are
+    # set. An instruction that sets F_ where 'must' holds after it stores F_ right away (eager): the store has to happen on
+    # every path anyway, and done there F_ need not stay in registers until the sync point (spills)
+    must = [False] * (n + 1)
+    work = list(range(n + 1)); inq = [True] * (n + 1)
+
+    def must_out(i):
+        return (bool(succ[i]) or i < n and tail[i]) and all(must[j] for j in succ[i])
+    while work:
+        i = work.pop(); inq[i] = False
+        if i == D: v = must_out(i)
+        else: v = sync[i] or to_d[i] or (not kill[i] and must_out(i))
+        if v and not must[i]:
+            must[i] = True
+            for p in pred[i]:
+                if not inq[p]: inq[p] = True; work.append(p)
+    eager = [NZCV_PLACE and write[i] and not hard[i] and must_out(i) for i in range(n)]
+    din = [False] * (n + 1); dout = [False] * (n + 1)
+
+    def dirty():
+        # ---- forward from the entry (clean) and the dispatch (clean: a BR to it stores first)
+        for k in range(n + 1): din[k] = dout[k] = False
+        work = list(range(n, -1, -1)); inq = [True] * (n + 1)
+        while work:
+            i = work.pop(); inq[i] = False
+            d = any(dout[p] and (p, i) not in estore for p in pred[i])
+            din[i] = d
+            if i == D or to_d[i]: o = False
+            elif sync[i]: o = d if term[i] else False
+            elif eager[i]: o = False
+            else: o = d or write[i]
+            if o != dout[i]:
+                dout[i] = o
+                for j in succ[i]:
+                    if not inq[j]: inq[j] = True; work.append(j)
+    # sr: from this point the flags reach a store (a sync point, an exit, a BR to the dispatch) before all four are set
+    sr = [False] * (n + 1)
+    work = list(range(n + 1)); inq = [True] * (n + 1)
+    while work:
+        i = work.pop(); inq[i] = False
+        if i == D: v = any(sr[j] for j in succ[i])
+        else: v = sync[i] or to_d[i] or undef[i] or tail[i] or (not kill[i] and any(sr[j] for j in succ[i]))
+        if v != sr[i]:
+            sr[i] = v
+            for p in pred[i]:
+                if not inq[p]: inq[p] = True; work.append(p)
+    for _ in range(n + 2):
+        dirty()
+        if not NZCV_PLACE: break
+        more = set()
+        # into a point from where the store is certain ('must'): store on the way in, F_ need not stay in registers
+        for i in range(n):
+            if dout[i]:
+                more.update((i, j) for j in succ[i] if j < n and must[j] and not sync[j] and not to_d[j] and (i, j) not in estore)
+        for j in range(n):
+            if not sr[j] or not din[j]: continue
+            ps = [p for p in pred[j] if (p, j) not in estore]
+            if not any(not dout[p] for p in ps): continue      # every way in is dirty: nothing to gain
+            more.update((p, j) for p in ps if dout[p] and p < j)
+        if not more: break
+        estore |= more
+    dirty()                                          # dirty as the edge stores leave it
+    estore = {e for e in estore if dout[e[0]]}       # an edge made clean by a later one stores nothing
+    # ---- live, backward. A store is a use of all four
+    lin = [0] * (n + 1); lout = [0] * (n + 1)
+    work = list(range(n + 1)); inq = [True] * (n + 1)
+    while work:
+        i = work.pop(); inq[i] = False
+        lo = 0
+        for j in succ[i]: lo |= FL_ALL if (i, j) in estore else lin[j]
+        lout[i] = lo
+        if i == D: li = lo
+        elif sync[i]: li = FL_ALL if din[i] else 0                 # stores (when dirty), then calls: nothing flows through
+        elif to_d[i]: li = lo | (FL_ALL if din[i] else 0)          # stores (when dirty), F_ goes on
+        else:
+            after = lo | (FL_ALL if tail[i] and dout[i] or eager[i] else 0)
+            st_ = FL_ALL if undef[i] and (din[i] or hard[i]) else 0
+            li = use[i] | st_ | (0 if kill[i] else after)
+        if li != lin[i]:
+            lin[i] = li
+            for p in pred[i]:
+                if not inq[p]: inq[p] = True; work.append(p)
+    st = [False] * n; ld = [False] * n
+    for i in range(n):
+        if sync[i] or to_d[i]:
+            st[i] = din[i]
+            ld[i] = sync[i] and not term[i] and lout[i] != 0
+        elif undef[i]:
+            st[i] = din[i] or hard[i]
+            ld[i] = lout[i] != 0 or hard[i]
+    return {'body': body, 'code': code, 'st': st, 'ld': ld, 'dout': dout[:n], 'estore': estore, 'eager': eager}
 
 
 # ======================================================================= interpreter
