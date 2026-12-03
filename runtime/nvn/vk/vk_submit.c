@@ -422,9 +422,9 @@ int vks_wait(uint64_t fence, uint64_t timeout_ns) {
     if (!fence) return 1;
     if (atomic_load(&g_vk.lost)) return 0;
     if (atomic_load(&g_vk.tl_done) >= fence) return 1;
-    // A poll (timeout 0) of work not yet handed to the queue cannot succeed: with NXRT_VK_POLL_NOWAIT=1 it asks for a submit pass and returns at once,
+    // A poll (timeout 0) of work not yet handed to the queue cannot succeed: it asks for a submit pass and returns at once,
     // instead of waiting for the pass (a vkQueueSubmit2 is 0.3 ms or more; the game's RHI polled for 1-6 ms a frame so, SWR_TRACE_SYNC on Orbitals)
-    extern int vkc_int(const char *, int); static int nowait = -1; if (nowait < 0) nowait = vkc_int("poll_nowait", 0);
+    extern int vkc_int(const char *, int); static int nowait = -1; if (nowait < 0) nowait = vkc_int("poll_nowait", 1);   // on by default: +0.6 fps in Orbitals' gameplay (2026-12-03); NXRT_VK_POLL_NOWAIT=0 for the old wait
     if (!timeout_ns && nowait && atomic_load(&g_vk.tl_submitted) < fence) { AcquireSRWLockExclusive(&g_lk); flush_locked(); ReleaseSRWLockExclusive(&g_lk); return 0; }
     if (atomic_load(&g_vk.tl_submitted) < fence) vks_flush();
     if (!timeout_ns) return !atomic_load(&g_vk.lost) && atomic_load(&g_vk.tl_done) >= fence;
