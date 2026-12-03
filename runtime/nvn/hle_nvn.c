@@ -1754,7 +1754,16 @@ static void frame_request(const char *what, int idx) {
 // on its own timer) is never blocked. The grid does not drift. A backend with a display of its own (gfx_link_active) paces the acquires instead
 static SRWLOCK g_disp_lk = SRWLOCK_INIT;
 static uint64_t g_vs_t0, g_vs_k, g_free_at[4], g_vs_skipped; static _Atomic uint64_t g_acq_wait_ns; static int g_shown = -1;
+static _Atomic uint64_t g_acq_grid_ns, g_acq_queued_ns, g_acq_backend_ns;   // acquire's three waits apart (frame_stats' "acquire waits" line)
 static uint64_t vsync_at(uint64_t k) { return g_vs_t0 + k * 1000000000ull / 60; }
+// NXRT_NVN_LATE_NOW=1: a present that missed its vsync on the grid counts as shown at once and the grid moves to it, so the texture it replaces is free
+// at once (as vk_present.c lets a late frame go at once) instead of at the next tick; frames still come at most one a vsync. Off: a late present waits
+// for the next tick, so with a swap chain of two the game is held to whole vsyncs (a frame of 17-25 ms takes 33)
+static int late_now(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("NXRT_NVN_LATE_NOW"); v = e && atoi(e) > 0; if (v) LOG("[nvn] late presents are shown at once and free the texture they replace (NXRT_NVN_LATE_NOW)"); }
+    return v;
+}
 // Schedules the present of texture idx made at `now`: returns the time it is shown; *skipped = vsyncs before it that showed nothing new (tests drive it with their own clock)
 uint64_t nxrt_nvn_display(uint64_t now, int interval, int idx, unsigned *skipped) {
     AcquireSRWLockExclusive(&g_disp_lk);
@@ -1764,8 +1773,10 @@ uint64_t nxrt_nvn_display(uint64_t now, int interval, int idx, unsigned *skipped
         uint64_t earliest = g_vs_k + (uint64_t)(interval > 0 ? interval : 1);
         k = (now - g_vs_t0) * 60 / 1000000000ull;
         if (vsync_at(k) < now) k++;
-        if (k > earliest) *skipped = (unsigned)(k - earliest);
-        else k = earliest;
+        if (k > earliest) {
+            *skipped = (unsigned)(k - earliest);
+            if (late_now()) { k = earliest; g_vs_t0 = now - k * 1000000000ull / 60; }   // the grid moves: this present's vsync is now
+        } else k = earliest;
     }
     g_vs_k = k;
     uint64_t at = vsync_at(k);
@@ -1793,12 +1804,15 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         if (until == UINT64_MAX) until = t0 + 1000000000ull / 60;   // the one texture on screen with no frame after it (a swap chain of one): a vsync
         if (until > t0) { uint64_t d = until - t0; plat_sleep_ns(d < 100000000ull ? d : 100000000ull); }
     }
+    uint64_t t1 = now_ns();
     // The previous present of this texture has not been handed to the GPU yet (the backend's present queue is a whole swap chain behind): wait for it
     if (aq_on() && *idx < 4 && (o->ticket[*idx] & AQ_SEQ)) aq_wait_seq(o->ticket[*idx] & ~AQ_SEQ, UINT64_MAX);   // its present is still queued: the ticket comes once it is translated
     uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
     if (tk & AQ_SEQ) tk = 0;   // never a backend ticket (only when the queued present is somehow not resolved: do not wait forever on it)
+    uint64_t t2 = now_ns();
     if (tk) gfx_present_wait(tk);
-    uint64_t waited = now_ns() - t0; if (waited > 50000) atomic_fetch_add(&g_acq_wait_ns, waited);
+    uint64_t t3 = now_ns(), waited = t3 - t0;
+    if (waited > 50000) { atomic_fetch_add(&g_acq_wait_ns, waited); atomic_fetch_add(&g_acq_grid_ns, t1 - t0); atomic_fetch_add(&g_acq_queued_ns, t2 - t1); atomic_fetch_add(&g_acq_backend_ns, t3 - t2); }
     if (trs_on()) LOG("[sync] acquire idx %d sync %p waited %.2f ms ticket %llx", *idx, (void *)s, (now_ns() - t0) / 1e6, (unsigned long long)tk);
     if (s) nvn_sync_publish((sync_t *)s, 2, aq_fence_now());   // the texture is free once the submissions before this point have completed
     if (!atomic_fetch_add(&g_acquires, 1)) frame_request("WindowAcquireTexture", *idx);
@@ -1811,10 +1825,12 @@ NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow
 }
 // ---------- Frame statistics: frame time and work every 300 frames, and the NVN calls of a frame (nxnative's "[nvn] frame N" lines, counted by the registry) ----------
 enum { STAT_N = 300 };
-static double g_st_int[STAT_N]; static int g_st_n; static uint64_t g_st_t0, g_st_skip0, g_st_wait0, g_st_nvn0, g_st_cyc0, g_st_sync0;
+static double g_st_int[STAT_N]; static int g_st_n; static uint64_t g_st_grid0, g_st_queued0, g_st_backend0;
+static uint64_t g_st_t0, g_st_skip0, g_st_wait0, g_st_nvn0, g_st_cyc0, g_st_sync0;
 static int dcmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double queued_ms) {
-    if (!g_st_n) { g_st_t0 = now; g_st_skip0 = g_vs_skipped; g_st_wait0 = atomic_load(&g_acq_wait_ns); g_st_nvn0 = atomic_load(&g_nvn_ns); g_st_cyc0 = atomic_load(&g_nvn_cyc); g_st_sync0 = atomic_load(&g_sync_ns); tsc_per_ns(); }
+    if (!g_st_n) { g_st_t0 = now; g_st_skip0 = g_vs_skipped; g_st_wait0 = atomic_load(&g_acq_wait_ns);
+                  g_st_grid0 = atomic_load(&g_acq_grid_ns); g_st_queued0 = atomic_load(&g_acq_queued_ns); g_st_backend0 = atomic_load(&g_acq_backend_ns); g_st_nvn0 = atomic_load(&g_nvn_ns); g_st_cyc0 = atomic_load(&g_nvn_cyc); g_st_sync0 = atomic_load(&g_sync_ns); tsc_per_ns(); }
     g_st_int[g_st_n] = interval_ms;
     if (++g_st_n < STAT_N) return;
     double secs = (now - g_st_t0) / 1e9, *v = g_st_int;
@@ -1823,6 +1839,9 @@ static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double que
         "shown %.1f ms after the present; acquire waited %.1f ms in all; submit+present %.2f ms a frame", (unsigned long long)n, (STAT_N - 1) / (secs > 0 ? secs : 1), v[STAT_N / 2], v[STAT_N * 95 / 100],
         v[STAT_N * 99 / 100], v[STAT_N - 1], (unsigned long long)(g_vs_skipped - g_st_skip0), queued_ms, (atomic_load(&g_acq_wait_ns) - g_st_wait0) / 1e6,
         (atomic_load(&g_nvn_ns) - g_st_nvn0) / 1e6 / STAT_N);
+    LOG("[nvn] acquire waits up to frame %llu: %.2f ms a frame for the vsync grid, %.2f for the texture's queued present to be translated, %.2f for its present on the backend",
+        (unsigned long long)n, (atomic_load(&g_acq_grid_ns) - g_st_grid0) / 1e6 / STAT_N, (atomic_load(&g_acq_queued_ns) - g_st_queued0) / 1e6 / STAT_N,
+        (atomic_load(&g_acq_backend_ns) - g_st_backend0) / 1e6 / STAT_N);
     { double r = tsc_per_ns(); if (r > 0) LOG("[nvn] submit CPU time up to frame %llu: %.2f ms a frame on the submitting thread (the rest of submit's time waited); game threads blocked in SyncWait %.2f ms a frame",
                                               (unsigned long long)n, (atomic_load(&g_nvn_cyc) - g_st_cyc0) / r / 1e6 / STAT_N, (atomic_load(&g_sync_ns) - g_st_sync0) / 1e6 / STAT_N); }
     if (aq_on()) { static uint64_t pns, pcyc; double r = tsc_per_ns(); uint64_t a = atomic_load(&g_aq_ns), c = atomic_load(&g_aq_cyc);
