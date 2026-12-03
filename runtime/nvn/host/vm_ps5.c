@@ -50,38 +50,47 @@ BOOL swr_ps5_virtual_free(LPVOID a, SIZE_T n, DWORD type){
 
 /* Guest memory the GPU reaches at the CPU's address (vk_mem.c pool_import: an imported pool). Its GPU access is part of the page protection, so a
    protection change there (the dirty tracker write-protecting a page for the textures stored in it) keeps GPU read/write, or the GPU would lose
-   the pool. The ranges are whole 16 KiB pages and never overlap (an insert over a range still there, a pool retiring while a new one is
-   imported over its pages, is refused: that pool stays mirrored). They are kept sorted, changed under g_res_lock
-   inside a sequence count, and read from the page-fault path with no lock and no allocation: a reader copies what it needs and tries again if
-   the count moved meanwhile (a seqlock) */
+   the pool. Each import's range (whole 16 KiB pages) is an owner, kept sorted in g_olo/g_ohi under g_res_lock and never read without it. Owners
+   overlap only when asked (shared 2: a pool imported over the pages of one still retiring); otherwise an insert over a range still there is
+   refused and that pool stays mirrored. What the readers see, g_glo/g_ghi, is the owners' union: sorted ranges that neither overlap nor touch,
+   rebuilt on each change inside a sequence count, and read from the page-fault path with no lock and no allocation: a reader copies what it
+   needs and tries again if the count moved meanwhile (a seqlock). A page stays shared until its last owner is removed */
 enum { GPU_RANGES = 8192 };
+static uintptr_t g_olo[GPU_RANGES], g_ohi[GPU_RANGES];   /* the owners, sorted by start (then end); duplicates allowed */
+static unsigned g_nown;
 static _Atomic uintptr_t g_glo[GPU_RANGES], g_ghi[GPU_RANGES];
-static _Atomic unsigned g_ngpu;   /* live ranges, g_glo/g_ghi[0..g_ngpu) sorted by address */
-static _Atomic unsigned g_gseq;   /* odd while a writer changes the table */
-static void gpu_move(unsigned to, unsigned from, unsigned n){   /* memmove for the atomic arrays */
-  if(to<from) for(unsigned i=0;i<n;i++){ atomic_store_explicit(&g_glo[to+i],atomic_load_explicit(&g_glo[from+i],memory_order_relaxed),memory_order_relaxed);
-                                       atomic_store_explicit(&g_ghi[to+i],atomic_load_explicit(&g_ghi[from+i],memory_order_relaxed),memory_order_relaxed); }
-  else for(unsigned i=n;i-->0;){ atomic_store_explicit(&g_glo[to+i],atomic_load_explicit(&g_glo[from+i],memory_order_relaxed),memory_order_relaxed);
-                                 atomic_store_explicit(&g_ghi[to+i],atomic_load_explicit(&g_ghi[from+i],memory_order_relaxed),memory_order_relaxed); } }
-/* the first range ending above x, of n */
+static _Atomic unsigned g_ngpu;   /* the union's ranges, g_glo/g_ghi[0..g_ngpu) sorted by address */
+static _Atomic unsigned g_gseq;   /* odd while a writer changes the union */
+/* the first union range ending above x, of n */
 static unsigned gpu_first(uintptr_t x, unsigned n){
   unsigned l=0, h=n;
   while(l<h){ unsigned m=(l+h)/2; if(atomic_load_explicit(&g_ghi[m],memory_order_relaxed)<=x) l=m+1; else h=m; }
   return l; }
-/* 1 done; 0 when shared and the table is full or the range overlaps one in it (the caller then does not share the range) */
+/* the union of the owners into g_glo/g_ghi, inside the sequence count; g_res_lock held */
+static void gpu_union(void){
+  atomic_fetch_add_explicit(&g_gseq,1,memory_order_relaxed); atomic_thread_fence(memory_order_release);
+  unsigned k=0;
+  for(unsigned i=0;i<g_nown;i++){
+    if(k && g_olo[i]<=atomic_load_explicit(&g_ghi[k-1],memory_order_relaxed)){
+      if(g_ohi[i]>atomic_load_explicit(&g_ghi[k-1],memory_order_relaxed)) atomic_store_explicit(&g_ghi[k-1],g_ohi[i],memory_order_relaxed); }
+    else { atomic_store_explicit(&g_glo[k],g_olo[i],memory_order_relaxed); atomic_store_explicit(&g_ghi[k],g_ohi[i],memory_order_relaxed); k++; } }
+  atomic_store_explicit(&g_ngpu,k,memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_gseq,1,memory_order_release); }
+/* shared 1 or 2: add [a, a+n) as an owner; 1 done, 0 when the table is full or (shared 1) the range overlaps a shared one: the caller then does
+   not share the range. shared 0: remove one owner of exactly that range (1, or 0 when there is none) */
 int swr_ps5_gpu_range(void* a, size_t n, int shared){
-  uintptr_t lo=(uintptr_t)a, hi=lo+n; int ok=1;
+  uintptr_t lo=(uintptr_t)a, hi=lo+n; int ok=0;
   pthread_mutex_lock(&g_res_lock);
-  unsigned used=atomic_load_explicit(&g_ngpu,memory_order_relaxed), i=gpu_first(lo,used);
-  if(!shared)   /* the exact range, wherever it sits */
-    while(i<used && !(atomic_load_explicit(&g_glo[i],memory_order_relaxed)==lo && atomic_load_explicit(&g_ghi[i],memory_order_relaxed)==hi)) i++;
-  if(shared && (used==GPU_RANGES || (i<used && atomic_load_explicit(&g_glo[i],memory_order_relaxed)<hi))) ok=0;
-  else if(shared || i<used){
-    atomic_fetch_add_explicit(&g_gseq,1,memory_order_relaxed); atomic_thread_fence(memory_order_release);
-    if(shared){ gpu_move(i+1,i,used-i); atomic_store_explicit(&g_glo[i],lo,memory_order_relaxed); atomic_store_explicit(&g_ghi[i],hi,memory_order_relaxed);
-                atomic_store_explicit(&g_ngpu,used+1,memory_order_relaxed); }
-    else { gpu_move(i,i+1,used-i-1); atomic_store_explicit(&g_ngpu,used-1,memory_order_relaxed); }
-    atomic_fetch_add_explicit(&g_gseq,1,memory_order_release); }
+  unsigned l=0, h=g_nown;   /* the first owner after (lo, hi) in the owners' order */
+  while(l<h){ unsigned m=(l+h)/2; if(g_olo[m]<lo || (g_olo[m]==lo && g_ohi[m]<=hi)) l=m+1; else h=m; }
+  if(shared){
+    unsigned n0=atomic_load_explicit(&g_ngpu,memory_order_relaxed), i=gpu_first(lo,n0);
+    if(g_nown<GPU_RANGES && (shared==2 || i==n0 || atomic_load_explicit(&g_glo[i],memory_order_relaxed)>=hi)){
+      memmove(&g_olo[l+1],&g_olo[l],(g_nown-l)*sizeof *g_olo); memmove(&g_ohi[l+1],&g_ohi[l],(g_nown-l)*sizeof *g_ohi);
+      g_olo[l]=lo; g_ohi[l]=hi; g_nown++; ok=1; } }
+  else if(l && g_olo[l-1]==lo && g_ohi[l-1]==hi){
+    memmove(&g_olo[l-1],&g_olo[l],(g_nown-l)*sizeof *g_olo); memmove(&g_ohi[l-1],&g_ohi[l],(g_nown-l)*sizeof *g_ohi); g_nown--; ok=1; }
+  if(ok) gpu_union();
   pthread_mutex_unlock(&g_res_lock); return ok; }
 
 /* [a, a+n) in address order as the parts outside the shared ranges (gap) and the parts inside them (shared). A gap stops at a shared range's

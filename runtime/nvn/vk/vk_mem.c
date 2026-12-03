@@ -40,10 +40,13 @@ typedef struct {
     int imported;                 // the guest pages are the buffer's memory (pool_import): no copies either way
     VkDeviceMemory imem;          // that import, of [ilo, ihi): the pool rounded out to the import's alignment
     uint64_t ilo, ihi;
+    int refused;                  // an import was wanted and refused: a mirror (counted in s_refused_live while it lives)
 } pool_t_;
 
 static pool_t_ *g_pool[MAXPOOL]; static int g_npool;
-static _Atomic uint64_t s_imported_pools, s_imported_bytes, s_import_failed;   // imported pools live now, their bytes, and imports refused (pool_import)
+static _Atomic uint64_t s_imported_pools, s_imported_bytes, s_import_failed, s_refused_live;   // imported pools live now, their bytes, imports refused
+// (pool_import), and the pools refused that live now
+static int g_import_overlap;   // NXRT_VK_IMPORT_OVERLAP=1: a pool may be imported over the pages of one still retiring (vkm_init)
 static _Atomic uint32_t g_pool_gen = 1;   // moves whenever a pool comes or goes (vkm_use's remembered buffers and offsets are then stale)
 static SRWLOCK g_lk = SRWLOCK_INIT;
 static uint64_t g_frame = 1;
@@ -305,6 +308,7 @@ static void pool_free(pool_t_ *p) {
         vkFreeMemory(g_vk.dev, p->imem, NULL);
         atomic_fetch_sub(&s_imported_pools, 1); atomic_fetch_sub(&s_imported_bytes, p->size);
     }
+    if (p->refused) atomic_fetch_sub(&s_refused_live, 1);
     if (p->shadow) {
         if (g_lz_mode > 0) lz_forget_pool(p);   // no listed page may copy into these shadows any more
         for (uint64_t i = 0; i < (p->npages + SHADOW_PAGES - 1) / SHADOW_PAGES; i++) free(p->shadow[i]);
@@ -402,7 +406,9 @@ static int pool_import(pool_t_ *p) {
     for (int i = 0; !why && i < g_npool; i++) if (g_pool[i] != p && g_pool[i]->lo < ihi && ilo < g_pool[i]->hi) why = "its 16 KiB pages overlap another pool";
 #ifdef __PS5__
     // shared before the grant: a protection change over the range from here on keeps the GPU's access (host/vm_ps5.c)
-    if (!why) { if (swr_ps5_gpu_range((void *)ilo, (size_t)in, 1)) shared = 1; else why = "the table of GPU-shared ranges is full, or a retiring pool still holds these pages"; }
+    // (with NXRT_VK_IMPORT_OVERLAP=1 a retiring pool's range may still be there: both own those pages until it is freed)
+    if (!why) { if (swr_ps5_gpu_range((void *)ilo, (size_t)in, g_import_overlap ? 2 : 1)) shared = 1;
+                else why = g_import_overlap ? "the table of GPU-shared ranges is full" : "the table of GPU-shared ranges is full, or a retiring pool still holds these pages"; }
 #endif
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkExternalMemoryBufferCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
@@ -429,7 +435,7 @@ static int pool_import(pool_t_ *p) {
         else if (vkBindBufferMemory(g_vk.dev, b, m, at) != VK_SUCCESS) why = "bind failed";
     }
     if (why) {
-        atomic_fetch_add(&s_import_failed, 1);
+        atomic_fetch_add(&s_import_failed, 1); atomic_fetch_add(&s_refused_live, 1); p->refused = 1;
         static int said; if (said++ < 8) VKLOG("memory pool %p+%#llx stays mirrored: %s", p->key, (unsigned long long)(p->hi - p->lo), why);
         if (m) vkFreeMemory(g_vk.dev, m, NULL);
         if (b) vkDestroyBuffer(g_vk.dev, b, NULL);
@@ -1280,8 +1286,9 @@ void vkm_frame_tick(uint64_t frame) {
           (double)(s.faults - prev.faults) / df, (s.fault_ns - prev.fault_ns) / 1e6 / df, (double)(s.preps - prev.preps) / df,
           (s.writeback_bytes - prev.writeback_bytes) / 1024.0 / df, (double)(s.wb_words - prev.wb_words) / df, (double)(s.wb_kept - prev.wb_kept) / df, (double)(s.wb_stale - prev.wb_stale) / df, (double)(s.wb_merged - prev.wb_merged) / df, (s.uncommitted_pages - prev.uncommitted_pages) * 4096.0 / 1048576.0 / df, (unsigned long long)s.hot_pages, (unsigned long long)s.staging_overflow,
           (unsigned long long)s.staging_waits, usage / 1048576.0, budget / 1048576.0, secs > 0 ? "" : "");
-    if (g_import_align) VKLOG("imported pools: %llu (%.1f MB), %llu left mirrored for want of an import", (unsigned long long)atomic_load(&s_imported_pools),
-                              atomic_load(&s_imported_bytes) / 1048576.0, (unsigned long long)atomic_load(&s_import_failed));
+    if (g_import_align) VKLOG("imported pools: %llu (%.1f MB); %llu live pools left mirrored for want of an import (%llu refused so far)%s", (unsigned long long)atomic_load(&s_imported_pools),
+                              atomic_load(&s_imported_bytes) / 1048576.0, (unsigned long long)atomic_load(&s_refused_live), (unsigned long long)atomic_load(&s_import_failed),
+                              g_import_overlap ? ", imports over retiring pools' pages allowed" : "");
     if (wb_gpu()) { static uint64_t p0, p1, p2, p3; uint64_t a, b, c, d; vkm_wd_counts(&a, &b, &c, &d);
         VKLOG("wb_gpu per frame: %.1f ranges compared on the GPU, %.0f changed blocks came back; checked %llu ranges so far, %llu blocks differing from the CPU's comparison",
               (double)(a - p0) / df, (double)(b - p1) / df, (unsigned long long)c, (unsigned long long)d); p0 = a; p1 = b; p2 = c; p3 = d; (void)p2; (void)p3; }
@@ -1323,6 +1330,7 @@ int vkm_init(void) {
     g_max_buffer = m4.maxBufferSize;
     if (g_vk.has.ext_mem_host && vkGetMemoryHostPointerPropertiesEXT && vkc_int("import_pools", 1)) {   // pool_import (the PS5 only enables the extension)
         g_import_align = hp.minImportedHostPointerAlignment > IMPORT_PAGE ? hp.minImportedHostPointerAlignment : IMPORT_PAGE;
+        g_import_overlap = vkc_int("import_overlap", 0);
         VKLOG("memory: CPU-visible pools are imported in place, rounded out to %llu KB (VK_EXT_external_memory_host): no copies for them", (unsigned long long)(g_import_align >> 10));
     }
     e = getenv("NXRT_VK_MAX_BUFFER_MB");   // test switch: pretend the device's largest buffer is smaller (AMD's 2048, to try its pool windows on another card)
