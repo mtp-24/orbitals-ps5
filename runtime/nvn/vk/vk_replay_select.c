@@ -21,13 +21,15 @@ VKR_DECL2(vkr1_)
 
 int vkc_int(const char *name, int def);
 static int g_two;   // copy 1 is set up (NXRT_VK_PARALLEL)
-static inline int mine(void) { return swr_tls_get()->vkr; }
+static int g_up;    // copy 1 was started: until then no thread can name it, so mine() skips the thread lookup (gfx_exec calls it per command)
+static inline int mine(void) { return g_up && swr_tls_get()->vkr; }
 
 int vkr_init(void) {
     if (vkr0_init()) return -1;
     g_two = vkc_int("parallel", 0) != 0;
     { int vkm_parallel_ok(void); if (g_two && !vkm_parallel_ok()) { VKRED("parallel translation is off: NXRT_VK_WB_BASE_DEVICE's ring has one recording thread"); g_two = 0; } }
     if (g_two && vkr1_init()) { VKRED("parallel translation: the replay's second copy did not start: one worker"); g_two = 0; }
+    g_up = g_two;
     return 0;
 }
 int vkr_parallel_ready(void) { return g_two; }

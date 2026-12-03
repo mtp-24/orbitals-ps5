@@ -27,6 +27,7 @@
 #define vkr_fence VKR_N(fence)
 #define vkr_fmt_as_ct VKR_N(fmt_as_ct)
 #define vkr_stats VKR_N(stats)
+#define vkr_counts VKR_N(counts)
 #define vkr_frame VKR_N(frame)
 #define vkr_gputime_next VKR_N(gputime_next)
 #define vkr_passdump_next VKR_N(passdump_next)
