@@ -7,7 +7,8 @@ reload every guest register. Two things must still hold, and each case here woul
     (SWR_FN escapes the guest memory pointer; without that, clang forwards the stored value across the call);
   - a loop that only reads guest memory sees another thread's store: a polling loop ends (a compiler barrier on every
     backward branch; without it, clang hoists the load and the loop spins forever, in leaf functions already before).
-The guest code is real A64 words through the real codegen. Each case is compiled at -O1 and -O2, on the host and, on an
+Both also hold in functions that keep NZCV in a local (codegen.flags_plan): a poll on a CMP / B.EQ, and a CMP before the
+call read by a B.NE after it. The guest code is real A64 words through the real codegen. Each case is compiled at -O1 and -O2, on the host and, on an
 arm64 Mac, also for x86_64 (Rosetta), and run with a time limit.
 Run: python3 -m unittest tests.test_lift_alias (needs a host C compiler: clang, gcc or CC_HOST)."""
 import os
@@ -47,11 +48,24 @@ CODE = {   # offset -> words
             0xd280004b,    #   mov x11, #2
             0xf900014b,    #   str x11, [x10]
             RET],
+    0x600: [0xb9400008,    # Q (leaf poll on the flags): ldr w8, [x0]
+            0x7100011f,    #   cmp w8, #0
+            0x54ffffc0,    #   b.eq Q
+            RET],
+    0x700: [0xd2880001,    # T: mov x1, #0x4000
+            0xd2800029,    #   mov x9, #1
+            0xf9000029,    #   str x9, [x1]
+            0xf100053f,    #   cmp x9, #1
+            0x97ffff7c,    #   bl W
+            0x54000061,    #   b.ne T+0x20 (the flags from before the call: not taken)
+            0xd2880001,    #   mov x1, #0x4000
+            0xf9400022,    #   ldr x2, [x1]
+            RET],
 }
 
 
 def program():
-    image = bytearray(0x600)
+    image = bytearray(0x800)
     for off, words in CODE.items():
         for i, w in enumerate(words): struct.pack_into('<I', image, off + 4 * i, w)
     m = Module('main', bytes(image), (0, len(image)), (0, 0), (0, 0), 0, bytes.fromhex('bb' * 16))
@@ -79,8 +93,9 @@ int main(int argc, char** argv){
   alarm(5);   /* a hoisted poll spins forever: the run is killed and the case fails */
   memset(&g_c,0,sizeof g_c); g_c.mem=g_mem;
   if(k==0){ F_8000400(&g_c,0x8000400); printf("x2 %llu\n",(unsigned long long)g_c.x[2]); return 0; }
+  if(k==4){ F_8000700(&g_c,0x8000700); printf("x2 %llu\n",(unsigned long long)g_c.x[2]); return 0; }
   pthread_t t; g_c.x[0]=0x6000; pthread_create(&t,0,flip,0);
-  if(k==1) F_8000100(&g_c,0x8000100); else F_8000200(&g_c,0x8000200);
+  if(k==1) F_8000100(&g_c,0x8000100); else if(k==2) F_8000200(&g_c,0x8000200); else F_8000600(&g_c,0x8000600);
   pthread_join(t,0); printf("done\n"); return 0; }
 '''
 
@@ -127,6 +142,16 @@ class LiftAliasTests(unittest.TestCase):
         for what, r in self.run_case(0):
             self.assertEqual((r.returncode, r.stdout.strip()), (0, 'x2 2'), what)
 
+    def test_flags_in_a_local_a_call_may_change_guest_memory(self):
+        self.assertIn('FL_INIT();', self.text[BASE + 0x700])   # NZCV in F_ here (else the case says nothing new)
+        for what, r in self.run_case(4):
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, 'x2 2'), what)
+
+    def test_flags_in_a_local_a_polling_loop_on_the_flags_sees_another_threads_store(self):
+        self.assertIn('FL_INIT();', self.text[BASE + 0x600])
+        for what, r in self.run_case(3):
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, 'done'), what)
+
     def test_a_leaf_polling_loop_sees_another_threads_store(self):
         for what, r in self.run_case(1):
             self.assertEqual((r.returncode, r.stdout.strip()), (0, 'done'), what)
@@ -140,6 +165,7 @@ class LiftAliasTests(unittest.TestCase):
         self.assertEqual(self.text[BASE + 0x100].count('CBAR()'), 1)
         self.assertEqual(self.text[BASE + 0x200].count('CBAR()'), 1)
         self.assertEqual(self.text[BASE + 0x400].count('CBAR()'), 0)
+        self.assertEqual(self.text[BASE + 0x600].count('CBAR()'), 1)
         self.assertIn('SWR_FN(F_8000400)', self.text[BASE + 0x400])
 
     def test_the_entry_escapes_guest_memory(self):
