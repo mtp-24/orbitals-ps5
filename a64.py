@@ -1015,6 +1015,21 @@ _UT = {8: 'b', 16: 'h', 32: 's', 64: 'd'}
 _ST = {8: 'sb', 16: 'sh', 32: 'ss', 64: 'sd'}
 _UC = {8: 'u8', 16: 'u16', 32: 'u32', 64: 'u64'}
 _QC = 'c->fpsr|=1u<<27;'
+# whole-register templates (cpu.h VGET / VPUT / VZHI, GCC / clang vector types): one SSE / AVX instruction for a shuffle, a shift or a
+# widening instead of a load and a store per lane
+_VU = {8: 'vu8', 16: 'vu16', 32: 'vu32', 64: 'vu64'}
+_VI = {8: 'vi8', 16: 'vi16', 32: 'vi32', 64: 'vi64'}
+_VUH = {8: 'vu8h', 16: 'vu16h', 32: 'vu32h'}
+_VIH = {8: 'vi8h', 16: 'vi16h', 32: 'vi32h'}
+
+
+def vput(rd, e, Q):
+    """rd = e (a vector), the top 64 bits cleared for a 64 bit form"""
+    return 'VPUT(%d,%s);' % (rd, e if Q else 'VZHI(%s)' % e)
+
+
+def vshuf(a, b, idx):
+    return '__builtin_shufflevector(%s,%s,%s)' % (a, b, ','.join(str(i) for i in idx))
 
 
 def fast_simd_int(g):
@@ -1114,11 +1129,10 @@ def fast_simd_int(g):
                 else: x, y = '(i64)a.%s[%d]' % (_ST[eb], 2 * i), '(i64)a.%s[%d]' % (_ST[eb], 2 * i + 1)
                 s += 'r.%s[%d]=(%s)(u64)(%s+%s); ' % (_UT[wb], i, _UC[wb], x, y)
             return s + 'c->v[%d]=r; }' % rd
-        if U:                                            # SHLL / SHLL2
+        if U:                                            # SHLL / SHLL2: one half widened (vpmovzx*), shifted by the lane size
             m = 64 // eb; off = m if Q else 0
-            s = '{ V128 a=c->v[%d], r; ' % rn
-            for i in range(m): s += 'r.%s[%d]=(%s)((u64)a.%s[%d]<<%d); ' % (_UT[wb], i, _UC[wb], _UT[eb], i + off, eb)
-            return s + 'c->v[%d]=r; }' % rd
+            a_ = 'VGET(%s,%d)' % (_VU[eb], rn)
+            return 'VPUT(%d,__builtin_convertvector(%s,%s)<<%d);' % (rd, vshuf(a_, a_, range(off, off + m)), _VU[wb], eb)
         return None
     # ---- shift by immediate, vector
     if (w & 0x9F800400) == 0x0F000400 and (w >> 19) & 15:
@@ -1126,14 +1140,12 @@ def fast_simd_int(g):
         size = 3
         while not (immh >> size) & 1: size -= 1
         eb = 8 << size; imm = (immh << 3) | immb; shr = 2 * eb - imm; shl = imm - eb
-        if op == 0x14:                                    # SSHLL/USHLL(2)
+        if op == 0x14:                                    # SSHLL/USHLL(2): one half sign / zero extended (vpmovsx* / vpmovzx*), shifted
             if size == 3: return None
             m = 64 // eb; off = m if Q else 0; wb = eb * 2
-            s = '{ V128 a=c->v[%d], r; ' % rn
-            for i in range(m):
-                src = '(u64)a.%s[%d]' % (_UT[eb], i + off) if U else '(u64)((i64)a.%s[%d])' % (_ST[eb], i + off)
-                s += 'r.%s[%d]=(%s)(%s<<%d); ' % (_UT[wb], i, _UC[wb], src, shl)
-            return s + 'c->v[%d]=r; }' % rd
+            a_ = 'VGET(%s,%d)' % ((_VU if U else _VI)[eb], rn)
+            e = '(%s)__builtin_convertvector(%s,%s)' % (_VU[wb], vshuf(a_, a_, range(off, off + m)), (_VU if U else _VI)[wb])
+            return 'VPUT(%d,%s);' % (rd, '%s<<%d' % (e, shl) if shl else e)
         if 0x10 <= op <= 0x13:                           # SHRN RSHRN SQ(R)SHRUN SQ(R)SHRN UQ(R)SHRN (2)
             if size == 3: return None
             wb = eb * 2; m = 64 // eb; off = m if Q else 0; rnd = op & 1; T = _UT[eb]
@@ -1164,26 +1176,21 @@ def fast_simd_int(g):
                 else: m = 0; v = '0'
                 s += 'r.%s[%d]=(%s)(%s|((u64)z.%s[%d]&0x%xull)); ' % (T, i, _UC[eb], v, T, i, ~m & full)
             return s + 'c->v[%d]=r; }' % rd
-        if op in (0x00, 0x02, 0x04, 0x06, 0x0A):
+        if op in (0x00, 0x02, 0x04, 0x06, 0x0A):        # SHL, (S|U)SHR, (S|U)RSHR, (S|U)SRA, (S|U)RSRA: whole-register shifts
             if size == 3 and not Q: return None
             if op == 0x0A and U: return None              # SLI
-            n = (128 if Q else 64) // eb; T = _UT[eb]
-            acc = op in (0x02, 0x06); rnd = (op >> 2) & 1
-            s = '{ V128 a=c->v[%d], z=c->v[%d], r; r.d[1]=0; ' % (rn, rd)
-            for i in range(n):
-                if op == 0x0A:
-                    v = '((u64)a.%s[%d]<<%d)' % (T, i, shl)
-                elif U:
-                    u = '(u64)a.%s[%d]' % (T, i)
-                    if shr >= 64: v = ('(%s>>63)' % u) if rnd else '0'
-                    else: v = '((%s>>%d)%s)' % (u, shr, ('+((%s>>%d)&1)' % (u, shr - 1)) if rnd else '')
-                else:
-                    sv = '(i64)a.%s[%d]' % (_ST[eb], i)
-                    if shr >= 64: v = '0' if rnd else '(u64)((%s)<0?-1:0)' % sv
-                    else: v = '(u64)((%s>>%d)%s)' % (sv, shr, ('+((%s>>%d)&1)' % (sv, shr - 1)) if rnd else '')
-                if acc: v = '((u64)z.%s[%d]+%s)' % (T, i, v)
-                s += 'r.%s[%d]=(%s)(%s); ' % (T, i, _UC[eb], v)
-            return s + 'c->v[%d]=r; }' % rd
+            VT = _VU[eb]; acc = op in (0x02, 0x06); rnd = (op >> 2) & 1
+            if op == 0x0A:
+                return vput(rd, 'VGET(%s,%d)<<%d' % (VT, rn, shl), Q)
+            # shr is 1..eb. a shift by the lane size: unsigned gives 0, signed the sign (a shift by eb-1); rounding adds the bit below
+            # (the same values as the u64 / i64 sums of simd_shimm, taken modulo the lane)
+            s = '{ %s a_=VGET(%s,%d); ' % ((_VU if U else _VI)[eb], (_VU if U else _VI)[eb], rn)
+            if U: v = '(a_>>%d)' % shr if shr < eb else '(%s){0}' % VT
+            else: v = '(%s)(a_>>%d)' % (VT, min(shr, eb - 1))
+            s += '%s v_=%s; ' % (VT, v)
+            if rnd: s += 'v_+=(%s)((a_>>%d)&1); ' % (VT, shr - 1)
+            if acc: s += 'v_+=VGET(%s,%d); ' % (VT, rd)
+            return s + vput(rd, 'v_', Q) + ' }'
         return None
     # ---- three different: (S|U)ADDL/ADDW/SUBL/SUBW/ABAL/ABDL/MLAL/MLSL/MULL (2)
     if (w & 0x9F200C00) == 0x0E200000:
@@ -1210,6 +1217,12 @@ def fast_simd_int(g):
         size = (w >> 22) & 3; op = (w >> 12) & 31
         if op not in (0x12, 0x14) or size == 3: return None
         eb = 8 << size; wb = eb * 2; m = 64 // eb; off = m if Q else 0; T = _UT[eb]
+        if op == 0x12 and not U:                         # XTN / XTN2: lanes truncated (one pack / shuffle); XTN2 keeps rd's low half
+            n_ = '__builtin_convertvector(VGET(%s,%d),%s)' % (_VU[wb], rn, _VUH[eb])
+            if Q:
+                o_ = 'VGET(%s,%d)' % (_VU[eb], rd)
+                return '{ %s n_=%s; %s o_=%s; VPUT(%d,%s); }' % (_VUH[eb], n_, _VUH[eb], vshuf(o_, o_, range(m)), rd, vshuf('o_', 'n_', range(2 * m)))
+            return '{ %s n_=%s; VPUT(%d,%s); }' % (_VUH[eb], n_, rd, vshuf('n_', '(%s){0}' % _VUH[eb], range(2 * m)))
         mx = (1 << eb) - 1; smax = (1 << (eb - 1)) - 1; smin = -(1 << (eb - 1))
         s = '{ V128 a=c->v[%d], o; ' % rn + ('o=c->v[%d]; ' % rd if Q else 'o.d[0]=0; ')
         for i in range(m):
@@ -1328,17 +1341,19 @@ def fast_simd(g):
     if (w & 0xBF208C00) == 0x0E000800:
         op = (w >> 12) & 7
         if op in (0, 4) or (size == 3 and not Q): return None
-        eb = 8 << size; n = (128 if Q else 64) // eb; T = LT[eb]; part = op >> 2; kind = op & 3
-        s = '{ V128 a=c->v[%d], b=c->v[%d], r; r.d[1]=0; ' % (rn, rm)
+        # one __builtin_shufflevector on whole registers (punpck*, shufps, pshufb...): lane k of b is index N+k (N lanes in 128 bits);
+        # the 64 bit forms fill their upper lanes with any lane (0) and clear them after
+        eb = 8 << size; n = (128 if Q else 64) // eb; N = 128 // eb; part = op >> 2; kind = op & 3
+        idx = []
         for i in range(n):
             if kind == 3:     # ZIP
-                e = '%s.%s[%d]' % ('a' if i % 2 == 0 else 'b', T, i // 2 + (n // 2 if part else 0))
+                k = i // 2 + (n // 2 if part else 0); idx.append(k if i % 2 == 0 else N + k)
             elif kind == 1:   # UZP
-                k = 2 * i + part; e = ('a.%s[%d]' % (T, k)) if k < n else ('b.%s[%d]' % (T, k - n))
+                k = 2 * i + part; idx.append(k if k < n else N + k - n)
             else:             # TRN
-                e = '%s.%s[%d]' % ('a' if i % 2 == 0 else 'b', T, (i // 2) * 2 + part)
-            s += 'r.%s[%d]=%s; ' % (T, i, e)
-        return s + 'c->v[%d]=r; }' % rd
+                k = (i // 2) * 2 + part; idx.append(k if i % 2 == 0 else N + k)
+        idx += [0] * (N - n)
+        return vput(rd, vshuf('VGET(%s,%d)' % (_VU[eb], rn), 'VGET(%s,%d)' % (_VU[eb], rm), idx), Q)
     # EXT
     if (w & 0xBFE08400) == 0x2E000000:
         imm4 = (w >> 11) & 15
@@ -1385,15 +1400,12 @@ def fast_simd(g):
             s = '{ V128 a=c->v[%d], b=c->v[%d], r; r.d[1]=0; ' % (rn, rm)
             for i in range(lanes): s += 'r.%s[%d]=(a.%s[%d]%sb.%s[%d])? %s : 0; ' % (I, i, T, i, cmpop, T, i, ones)
             return s + 'c->v[%d]=r; }' % rd
-        if op == 3:
+        if op == 3:   # AND BIC ORR ORN EOR, MOV (ORR with rn = rm): one 128 bit op
             if U == 0 and size == 2 and rn == rm:   # MOV v
-                return 'c->v[%d].d[0]=c->v[%d].d[0]; c->v[%d].d[1]=%s;' % (rd, rn, rd, 'c->v[%d].d[1]' % rn if Q else '0')
+                return vput(rd, 'VGET(vu64,%d)' % rn, Q)
             ops = {(0, 0): '%s&%s', (0, 1): '%s&~%s', (0, 2): '%s|%s', (0, 3): '%s|~%s', (1, 0): '%s^%s'}
             if (U, size) in ops:
-                e = ops[(U, size)]
-                s = '{ u64 a0=c->v[%d].d[0],a1=c->v[%d].d[1],b0=c->v[%d].d[0],b1=c->v[%d].d[1]; c->v[%d].d[0]=%s; c->v[%d].d[1]=%s; }' % (
-                    rn, rn, rm, rm, rd, e % ('a0', 'b0'), rd, (e % ('a1', 'b1')) if Q else '0')
-                return s
+                return vput(rd, '(%s)' % (ops[(U, size)] % ('VGET(vu64,%d)' % rn, 'VGET(vu64,%d)' % rm)), Q)
             return None
         if op >= 0x18:
             sz = size & 1; hi = size >> 1
@@ -1407,6 +1419,8 @@ def fast_simd(g):
             elif U == 0 and op == 0x19: acc = '-' if hi else '+'
             if acc and not sz:
                 return 'v_fmla32(c,%d,%d,%d,%d,%d);' % (rd, rn, rm, Q, hi)
+            if acc:   # FMLA / FMLS .2D (Q=1, checked above)
+                return 'v_fmla64(c,%d,%d,%d,%d);' % (rd, rn, rm, hi)
             if fe is not None:   # FADD FSUB FMUL FDIV: one host vector op, ARM's NaN rules out of line (cpu.h v_f3_*)
                 f3 = {0x1A: 1 if hi else 0, 0x1B: 2, 0x1F: 3}[op]
                 return 'v_f3_64(c,%d,%d,%d,%d);' % (rd, rn, rm, f3) if sz else 'v_f3_32(c,%d,%d,%d,%d,%d);' % (rd, rn, rm, Q, f3)
@@ -1432,12 +1446,9 @@ def fast_simd(g):
                     s += 'r.%s[%d]=FNAN2_%s(%s,a.%s[%d],b.%s[%d]); ' % (T, i, W, (fe % (T, T)) % (i, i), T, i, T, i)
             if not Q: s += 'r.d[1]=0; '
             return s + 'c->v[%d]=r; }' % rd
-        if op == 0x10 and (Q or size < 3):   # integer ADD/SUB
-            eb = 8 << size; lanes = (128 if Q else 64) // eb; T = {8: 'b', 16: 'h', 32: 's', 64: 'd'}[eb]
-            s = '{ V128 a=c->v[%d], b=c->v[%d], r; ' % (rn, rm)
-            for i in range(lanes): s += 'r.%s[%d]=a.%s[%d]%sb.%s[%d]; ' % (T, i, T, i, '-' if U else '+', T, i)
-            if not Q: s += 'r.d[1]=0; '
-            return s + 'c->v[%d]=r; }' % rd
+        if op == 0x10 and (Q or size < 3):   # integer ADD/SUB: one padd* / psub*
+            VT = _VU[8 << size]
+            return vput(rd, '(VGET(%s,%d)%sVGET(%s,%d))' % (VT, rn, '-' if U else '+', VT, rm), Q)
         return None
     # FMUL/FMLA/FMLS by element, vector + scalar
     if (w & 0x9F000400) == 0x0F000000 or (w & 0xDF000400) == 0x5F000000:
@@ -1452,6 +1463,10 @@ def fast_simd(g):
             if sz and not Q: return None
             lanes = 2 if sz else (4 if Q else 2)
         T = 'df' if sz else 'f'
+        if not scalar:   # vector forms: the element broadcast, one host vector op (cpu.h v_fmla32e / v_fmla64e / v_fmul32e)
+            if op in (1, 5):
+                return 'v_fmla64e(c,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, op == 5) if sz else 'v_fmla32e(c,%d,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, Q, op == 5)
+            if not sz: return 'v_fmul32e(c,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, Q)
         s = '{ V128 a=c->v[%d], r=c->v[%d]; %s e=c->v[%d].%s[%d]; ' % (rn, rd, 'f64' if sz else 'f32', m, T, idx)
         if scalar or op == 9: s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; %s e=c->v[%d].%s[%d]; ' % (rn, 'f64' if sz else 'f32', m, T, idx)
         if scalar and op != 9: s = '{ V128 a=c->v[%d], r; %s d0=c->v[%d].%s[0]; r.d[0]=0; r.d[1]=0; %s e=c->v[%d].%s[%d]; ' % (

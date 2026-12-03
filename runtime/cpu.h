@@ -452,16 +452,37 @@ f32 swr_fnan2_32(f32 a, f32 b); f64 swr_fnan2_64(f64 a, f64 b); f32 swr_fnan3_32
 #define FMLA64(d,a,b) ((d)+(a)*(b))
 #endif
 #endif
-/* Packed FMLA/FMLS on single-precision lanes. Use the same intermediate precision as FMLA32. */
-SWR_INLINE void v_fmla32(CPU* c, unsigned d, unsigned n, unsigned m, int q, int subtract){
-  V128 addend = c->v[d], left = c->v[n], right = c->v[m], result = {{0}};
+/* Whole 128 bit AdvSIMD values for the inline templates (a64.py): GCC / clang vector types, so that a lane shuffle, a shift
+   or a widening is one SSE / AVX instruction instead of a load and a store per lane. VGET reads a register as a vector,
+   VPUT writes one (both 16 byte moves), VZHI clears the top 64 bits (the 64 bit forms). The V128 layout is unchanged:
+   lane i of a vector is lane i of the union */
+#if !defined(__TINYC__)
+typedef u8  vu8  __attribute__((vector_size(16))); typedef i8  vi8  __attribute__((vector_size(16)));
+typedef u16 vu16 __attribute__((vector_size(16))); typedef i16 vi16 __attribute__((vector_size(16)));
+typedef u32 vu32 __attribute__((vector_size(16))); typedef i32 vi32 __attribute__((vector_size(16)));
+typedef u64 vu64 __attribute__((vector_size(16))); typedef i64 vi64 __attribute__((vector_size(16)));
+typedef u8  vu8h  __attribute__((vector_size(8))); typedef i8  vi8h  __attribute__((vector_size(8)));    /* 64 bit halves */
+typedef u16 vu16h __attribute__((vector_size(8))); typedef i16 vi16h __attribute__((vector_size(8)));
+typedef u32 vu32h __attribute__((vector_size(8))); typedef i32 vi32h __attribute__((vector_size(8)));
+#define VGET(T,n) ({ T v__; memcpy(&v__,&c->v[n],16); v__; })
+#define VPUT(n,x) do{ __typeof__(x) v__=(x); memcpy(&c->v[n],&v__,16); }while(0)
+#define VZHI(x) ((__typeof__(x))__builtin_shufflevector((vu64)(x),(vu64){0,0},0,2))
+#endif
+
+/* Packed FMLA/FMLS and FMUL on single / double lanes, vector and by element (a64.py). One host vector op; when an active lane comes
+   out NaN, ARM's NaN rules (FNAN2_* / FNAN3_*) lane by lane out of line, on the same operands, so the common path keeps everything
+   in registers. FMLA32 / FMLA64 decide fused or not, as swr_simd's fmla_ does (fused when the build has FMA, the console's case).
+   Two-lane forms (q=0) clear the upper half and do not operate on its lanes (0 * 1 + 0 there: never NaN, never a denormal) */
 #if defined(__SSE2__) && !defined(__TINYC__)
-  __m128 a, b, z, value;
-  memcpy(&a, &left, sizeof a);
-  memcpy(&b, &right, sizeof b);
-  memcpy(&z, &addend, sizeof z);
-  if(subtract) a = _mm_xor_ps(a, _mm_castsi128_ps(_mm_set1_epi32((i32)0x80000000u)));
-  // Two-lane instructions leave the upper half clear and do not operate on inactive lanes.
+/* z + a*b (a already negated for FMLS, FPNeg flips a NaN's sign too) */
+__attribute__((noinline, cold)) static void v_fmla32_nan_(CPU* c, unsigned d, __m128 value, __m128 z, __m128 a, __m128 b, int q){
+  V128 r, zz, aa, bb; memcpy(&r, &value, 16); memcpy(&zz, &z, 16); memcpy(&aa, &a, 16); memcpy(&bb, &b, 16);
+  for(int lane=0; lane<(q ? 4 : 2); ++lane) r.f[lane] = FNAN3_32(r.f[lane], zz.f[lane], aa.f[lane], bb.f[lane]);
+  if(!q) r.d[1] = 0;
+  c->v[d] = r;
+}
+SWR_INLINE void v_fmla32x(CPU* c, unsigned d, __m128 z, __m128 a, __m128 b, int q){
+  __m128 value;
 #if defined(__FMA__)
   if(!q){
     __m128 zero = _mm_setzero_ps();
@@ -478,21 +499,101 @@ SWR_INLINE void v_fmla32(CPU* c, unsigned d, unsigned n, unsigned m, int q, int 
     value = _mm_movelh_ps(value, _mm_cvtpd_ps(high));
   }
 #endif
-  memcpy(&result, &value, sizeof result);
-  if(UNLIKELY(_mm_movemask_ps(_mm_cmpunord_ps(value, value)))){
-    for(int lane=0; lane<(q ? 4 : 2); ++lane){
-      f32 x = subtract ? FNEG32(left.f[lane]) : left.f[lane];
-      result.f[lane] = FNAN3_32(result.f[lane], addend.f[lane], x, right.f[lane]);
-    }
+  if(UNLIKELY(_mm_movemask_ps(_mm_cmpunord_ps(value, value)) & (q ? 15 : 3))){ v_fmla32_nan_(c, d, value, z, a, b, q); return; }
+  memcpy(&c->v[d], &value, 16);
+}
+SWR_INLINE __m128 v_ld32_(CPU* c, unsigned n){ __m128 x; memcpy(&x, &c->v[n], 16); return x; }
+SWR_INLINE __m128d v_ld64_(CPU* c, unsigned n){ __m128d x; memcpy(&x, &c->v[n], 16); return x; }
+SWR_INLINE __m128 v_neg32_(__m128 x){ return _mm_xor_ps(x, _mm_castsi128_ps(_mm_set1_epi32((i32)0x80000000u))); }
+SWR_INLINE __m128d v_neg64_(__m128d x){ return _mm_xor_pd(x, _mm_castsi128_pd(_mm_set1_epi64x((i64)0x8000000000000000ull))); }
+/* FMLA / FMLS (vector) */
+SWR_INLINE void v_fmla32(CPU* c, unsigned d, unsigned n, unsigned m, int q, int subtract){
+  __m128 a = v_ld32_(c, n), b = v_ld32_(c, m), z = v_ld32_(c, d);
+  v_fmla32x(c, d, z, subtract ? v_neg32_(a) : a, b, q);
+}
+/* FMLA / FMLS (by element): lane idx of m in every lane */
+SWR_INLINE void v_fmla32e(CPU* c, unsigned d, unsigned n, unsigned m, unsigned idx, int q, int subtract){
+  __m128 a = v_ld32_(c, n), z = v_ld32_(c, d), b = _mm_set1_ps(c->v[m].f[idx]);
+  v_fmla32x(c, d, z, subtract ? v_neg32_(a) : a, b, q);
+}
+__attribute__((noinline, cold)) static void v_fmul32_nan_(CPU* c, unsigned d, __m128 value, __m128 a, __m128 b, int q){
+  V128 r, aa, bb; memcpy(&r, &value, 16); memcpy(&aa, &a, 16); memcpy(&bb, &b, 16);
+  for(int lane=0; lane<(q ? 4 : 2); ++lane) r.f[lane] = FNAN2_32(r.f[lane], aa.f[lane], bb.f[lane]);
+  if(!q) r.d[1] = 0;
+  c->v[d] = r;
+}
+/* FMUL (by element) */
+SWR_INLINE void v_fmul32e(CPU* c, unsigned d, unsigned n, unsigned m, unsigned idx, int q){
+  __m128 a = v_ld32_(c, n), b = _mm_set1_ps(c->v[m].f[idx]);
+  if(!q){ a = _mm_movelh_ps(a, _mm_setzero_ps()); b = _mm_movelh_ps(b, _mm_set1_ps(1.0f)); }
+  __m128 value = _mm_mul_ps(a, b);
+  if(!q) value = _mm_movelh_ps(value, _mm_setzero_ps());
+  if(UNLIKELY(_mm_movemask_ps(_mm_cmpunord_ps(value, value)))){ v_fmul32_nan_(c, d, value, a, b, q); return; }
+  memcpy(&c->v[d], &value, 16);
+}
+#if defined(__FMA__)
+__attribute__((noinline, cold)) static void v_fmla64_nan_(CPU* c, unsigned d, __m128d value, __m128d z, __m128d a, __m128d b){
+  V128 r, zz, aa, bb; memcpy(&r, &value, 16); memcpy(&zz, &z, 16); memcpy(&aa, &a, 16); memcpy(&bb, &b, 16);
+  for(int lane=0; lane<2; ++lane) r.df[lane] = FNAN3_64(r.df[lane], zz.df[lane], aa.df[lane], bb.df[lane]);
+  c->v[d] = r;
+}
+SWR_INLINE void v_fmla64x(CPU* c, unsigned d, __m128d z, __m128d a, __m128d b){   /* two lanes, Q=1 only (a64.py) */
+  __m128d value = _mm_fmadd_pd(a, b, z);
+  if(UNLIKELY(_mm_movemask_pd(_mm_cmpunord_pd(value, value)))){ v_fmla64_nan_(c, d, value, z, a, b); return; }
+  memcpy(&c->v[d], &value, 16);
+}
+SWR_INLINE void v_fmla64(CPU* c, unsigned d, unsigned n, unsigned m, int subtract){
+  __m128d a = v_ld64_(c, n);
+  v_fmla64x(c, d, v_ld64_(c, d), subtract ? v_neg64_(a) : a, v_ld64_(c, m));
+}
+SWR_INLINE void v_fmla64e(CPU* c, unsigned d, unsigned n, unsigned m, unsigned idx, int subtract){
+  __m128d a = v_ld64_(c, n);
+  v_fmla64x(c, d, v_ld64_(c, d), subtract ? v_neg64_(a) : a, _mm_set1_pd(c->v[m].df[idx]));
+}
+#endif
+#endif
+/* without SSE (or without FMA for the double lanes): lane by lane, FMLA32 / FMLA64 as swr_simd rounds them */
+#if !(defined(__SSE2__) && !defined(__TINYC__))
+SWR_INLINE void v_fmla32e(CPU* c, unsigned d, unsigned n, unsigned m, unsigned idx, int q, int subtract){
+  V128 addend = c->v[d], left = c->v[n], result = {{0}}; f32 e = c->v[m].f[idx];
+  for(int lane=0; lane<(q ? 4 : 2); ++lane){
+    f32 x = subtract ? FNEG32(left.f[lane]) : left.f[lane];
+    result.f[lane] = FNAN3_32(FMLA32(addend.f[lane], x, e), addend.f[lane], x, e);
   }
-#else
+  c->v[d] = result;
+}
+SWR_INLINE void v_fmla32(CPU* c, unsigned d, unsigned n, unsigned m, int q, int subtract){
+  V128 addend = c->v[d], left = c->v[n], right = c->v[m], result = {{0}};
   for(int lane=0; lane<(q ? 4 : 2); ++lane){
     f32 x = subtract ? FNEG32(left.f[lane]) : left.f[lane];
     result.f[lane] = FNAN3_32(FMLA32(addend.f[lane], x, right.f[lane]), addend.f[lane], x, right.f[lane]);
   }
-#endif
   c->v[d] = result;
 }
+SWR_INLINE void v_fmul32e(CPU* c, unsigned d, unsigned n, unsigned m, unsigned idx, int q){
+  V128 left = c->v[n], result = {{0}}; f32 e = c->v[m].f[idx];
+  for(int lane=0; lane<(q ? 4 : 2); ++lane){ f32 x = left.f[lane]; result.f[lane] = FNAN2_32(x*e, x, e); }
+  c->v[d] = result;
+}
+#endif
+#if !(defined(__SSE2__) && defined(__FMA__) && !defined(__TINYC__))
+SWR_INLINE void v_fmla64e(CPU* c, unsigned d, unsigned n, unsigned m, unsigned idx, int subtract){
+  V128 addend = c->v[d], left = c->v[n], result; f64 e = c->v[m].df[idx];
+  for(int lane=0; lane<2; ++lane){
+    f64 x = subtract ? FNEG64(left.df[lane]) : left.df[lane];
+    result.df[lane] = FNAN3_64(FMLA64(addend.df[lane], x, e), addend.df[lane], x, e);
+  }
+  c->v[d] = result;
+}
+SWR_INLINE void v_fmla64(CPU* c, unsigned d, unsigned n, unsigned m, int subtract){
+  V128 addend = c->v[d], left = c->v[n], right = c->v[m], result;
+  for(int lane=0; lane<2; ++lane){
+    f64 x = subtract ? FNEG64(left.df[lane]) : left.df[lane];
+    result.df[lane] = FNAN3_64(FMLA64(addend.df[lane], x, right.df[lane]), addend.df[lane], x, right.df[lane]);
+  }
+  c->v[d] = result;
+}
+#endif
 
 /* FADD / FSUB / FMUL / FDIV (vector) as one host vector op: the lane-by-lane form with a NaN branch on each lane was ~119k lanes of the
    game's code. IEEE gives every host the same result unless it is NaN, and the result is NaN whenever an operand is, so only a NaN in an

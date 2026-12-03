@@ -35,8 +35,16 @@ def fam_2misc():
 
 
 def fam_3same():
-    Q = random.randrange(2)
-    if random.randrange(2): U, size, op = 0, random.randrange(3), 0x13
+    # MUL, FCMEQ/FCMGE/FCMGT, AND/BIC/ORR/ORN/EOR and MOV (ORR rn = rm), ADD/SUB
+    Q = random.randrange(2); k = random.randrange(4)
+    if k == 2:
+        U, size = random.choice([(0, 0), (0, 1), (0, 2), (0, 3), (1, 0)]); n = r5(); m = n if random.randrange(3) == 0 else r5()
+        return (Q << 30) | (U << 29) | 0x0E200400 | (size << 22) | (m << 16) | (0x03 << 11) | (n << 5) | r5()
+    if k == 3:
+        U = random.randrange(2); size = random.randrange(4)
+        if size == 3: Q = 1
+        return (Q << 30) | (U << 29) | 0x0E200400 | (size << 22) | (r5() << 16) | (0x10 << 11) | (r5() << 5) | r5()
+    if k == 0: U, size, op = 0, random.randrange(3), 0x13
     else:
         U, hi = random.choice([(0, 0), (1, 0), (1, 1)]); size = (hi << 1) | random.randrange(2); op = 0x1C
     return (Q << 30) | (U << 29) | 0x0E200400 | (size << 22) | (r5() << 16) | (op << 11) | (r5() << 5) | r5()
@@ -181,6 +189,18 @@ for q in range(2):
             elif i % 4 == 3: n = m = d
             w = 0x0E20CC00 | (q << 30) | (negate << 23) | (m << 16) | (n << 5) | d
             cases.append((w, a.emit_static(w, 0x1000)))
+# The same for FMLA / FMLS .2D and for FMLA / FMLS / FMUL by element (single and double lanes), the element's register aliased too
+for i in range(48):
+    d, n, m = r5(), r5(), r5() & 15
+    if i % 4 == 1: n = d
+    elif i % 4 == 2: m = d & 15; d = m
+    elif i % 4 == 3: n = m = d = d & 15
+    if i < 8:
+        w = 0x4E60CC00 | ((i & 1) << 23) | (m << 16) | (n << 5) | d
+    else:
+        dbl = i % 3 == 0; Q = 1 if dbl else (i >> 2) & 1; op = (1, 5, 9)[i % 3 if not dbl else (i >> 3) % 3]
+        w = (Q << 30) | 0x0F000000 | ((3 if dbl else 2) << 22) | ((0 if dbl else (i >> 3) & 1) << 21) | (m << 16) | (op << 12) | (((i >> 4) & 1) << 11) | (n << 5) | d
+    cases.append((w, a.emit_static(w, 0x1000)))
 while len(cases) < 3000:
     w = random.choice(fams)()
     code = a.emit_static(w, 0x1000)
