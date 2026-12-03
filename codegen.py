@@ -512,7 +512,8 @@ def flags_plan(f, s, dec, need_d):
     # a store on a forward edge (estore: (from, to)) into a point that other paths reach clean, for 'if(x) call();':
     # without it the path that skips the call stays dirty, and so does the rest of the function, every call after it
     # storing F_ and loading it back. Only where the flags at that point go on to a store before being set (sr) and
-    # never on a backward edge (a loop that sets the flags would store them on every turn)
+    # not on a backward edge by the later rules (a loop that sets the flags would store them on every turn); the first `more` rule
+    # can put one there, only when the loop header already stores on every path, so no turn stores more than before
     estore = set()
     # must: every path from this point reaches a store (a sync point, an exit, a BR to the dispatch) before all four are
     # set. An instruction that sets F_ where 'must' holds after it stores F_ right away (eager): the store has to happen on

@@ -518,7 +518,7 @@ typedef u32 vu32h __attribute__((vector_size(8))); typedef i32 vi32h __attribute
 /* Packed FMLA/FMLS and FMUL on single / double lanes, vector and by element (a64.py). One host vector op; when an active lane comes
    out NaN, ARM's NaN rules (FNAN2_* / FNAN3_*) lane by lane out of line, on the same operands, so the common path keeps everything
    in registers. FMLA32 / FMLA64 decide fused or not, as swr_simd's fmla_ does (fused when the build has FMA, the console's case).
-   Two-lane forms (q=0) clear the upper half and do not operate on its lanes (0 * 1 + 0 there: never NaN, never a denormal) */
+   Two-lane forms (q=0) clear the upper half and do not operate on its lanes (0 * 0 + 0 there in the FMA path, 0 * 1 for FMUL by element: never NaN, never a denormal) */
 #if defined(__SSE2__) && !defined(__TINYC__)
 /* z + a*b (a already negated for FMLS, FPNeg flips a NaN's sign too) */
 __attribute__((noinline, cold)) static void v_fmla32_nan_(CPU* c, unsigned d, __m128 value, __m128 z, __m128 a, __m128 b, int q){
