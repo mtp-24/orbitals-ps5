@@ -422,6 +422,10 @@ int vks_wait(uint64_t fence, uint64_t timeout_ns) {
     if (!fence) return 1;
     if (atomic_load(&g_vk.lost)) return 0;
     if (atomic_load(&g_vk.tl_done) >= fence) return 1;
+    // A poll (timeout 0) of work not yet handed to the queue cannot succeed: with NXRT_VK_POLL_NOWAIT=1 it asks for a submit pass and returns at once,
+    // instead of waiting for the pass (a vkQueueSubmit2 is 0.3 ms or more; the game's RHI polled for 1-6 ms a frame so, SWR_TRACE_SYNC on Orbitals)
+    extern int vkc_int(const char *, int); static int nowait = -1; if (nowait < 0) nowait = vkc_int("poll_nowait", 0);
+    if (!timeout_ns && nowait && atomic_load(&g_vk.tl_submitted) < fence) { AcquireSRWLockExclusive(&g_lk); flush_locked(); ReleaseSRWLockExclusive(&g_lk); return 0; }
     if (atomic_load(&g_vk.tl_submitted) < fence) vks_flush();
     if (!timeout_ns) return !atomic_load(&g_vk.lost) && atomic_load(&g_vk.tl_done) >= fence;
     uint64_t t0 = now_ns();
