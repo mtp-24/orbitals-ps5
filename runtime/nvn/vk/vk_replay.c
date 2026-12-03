@@ -941,7 +941,7 @@ static VkBufferView tbuf_view(int tid, int ct, int writable) {   // a texel buff
     static int on = -1; if (on < 0) on = vkc_int("tbuf_memo", 1);
     vkt_reg r; const vkf_info *fi = NULL; uint64_t n = 0, mem;
     if (on && tid > 0 && !g_tbd_key) {   // (the texel dump needs the registration)
-        LONG gen = g_vkt_reg_gen; tbuf_memo_e *e = &g_tbmemo[(((uint32_t)tid * 2654435761u) ^ (uint32_t)(ct * 31 + writable)) >> 22];
+        LONG gen = g_vkt_reg_gen; tbuf_memo_e *e = &g_tbmemo[(((uint32_t)tid * 2654435761u) >> 22) ^ ((uint32_t)(ct * 2 + writable) & 1023u)];   // (ct and writable in the slot: one tid read both ways keeps two entries)
         if (!(e->tid == (uint32_t)tid && e->ct == (int8_t)ct && e->wr == (int8_t)writable && e->sub == g_memo_sub && e->gen == gen)) {
             int ok = tbuf_reg(tid, ct, writable, &r, &fi, &n);
             if (g_vkt_reg_gen != gen) { if (!ok) return VK_NULL_HANDLE; mem = (uint64_t)(uintptr_t)r.t.mem; goto have; }
