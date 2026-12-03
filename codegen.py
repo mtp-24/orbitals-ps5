@@ -289,16 +289,38 @@ FL_ALL = 15
 NZCV_PLACE = True
 
 
+_FL_MEMO = {}     # a64 hands out the same C for the same encoding: a game has far fewer distinct texts than instructions
+
+
 def flags_local(code):
     """(C on F_, True) when code touches the flags only in the ways F_ handles; (code, False) when it needs the CPU's
     flags (stored before, loaded after); (code, None) when it has nothing to do with the flags"""
+    r = _FL_MEMO.get(code)
+    if r is None:
+        if len(_FL_MEMO) > 1 << 20: _FL_MEMO.clear()
+        r = _FL_MEMO[code] = _flags_local(code)
+    return r
+
+
+def _flags_local(code):
     rest = _FLAG_FREE.sub('', _FLAG_GET.sub('', _FLAG_CALL.sub('', _FLAG_FIELD.sub('', code))))
     if _BARE_C.search(rest.replace('UNDEF()', '')): return code, False
     new = _FLAG_GET.sub('get_nzcv_f(&F_)', _FLAG_CALL.sub(r'\1_f(&F_,', _FLAG_FIELD.sub(r'F_.\1', code)))
     return new, (True if new != code else None)
 
 
+_FE_MEMO = {}
+
+
 def flags_effect(code):
+    r = _FE_MEMO.get(code)
+    if r is None:
+        if len(_FE_MEMO) > 1 << 20: _FE_MEMO.clear()
+        r = _FE_MEMO[code] = _flags_effect(code)
+    return r
+
+
+def _flags_effect(code):
     """(flags read, all four set, any set) of C on F_. In every template the reads come before the writes (a condition,
     a carry in). All four are set only by one helper call that always runs, or CCMP's 'if(...) helper; else set_nzcv';
     any other write (RMIF's) counts as a read of all four and no kill"""
@@ -422,6 +444,9 @@ def flags_plan(f, s, dec, need_d):
     stores F_ only where it is dirty. F_ is 'live' after a sync point when some path from there reads F_, or reaches a
     store, before something sets all four: only then is F_ loaded back. Every load and store left out would only have
     moved the same bits again"""
+    if not any(flags_local(r)[1] for w, r in dec if isinstance(r, str) and r) and \
+            not any(flags_local(o)[1] is not None for w, r in dec if isinstance(r, tuple) for o in r[1:] if isinstance(o, str)):
+        return None                                   # nothing here works on the flags
     n = len(s)
     idx = {x: i for i, x in enumerate(s)}
     body = {}; code = {}
