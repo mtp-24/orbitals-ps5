@@ -4,6 +4,7 @@
 // winding rules (draw_), clears with their scissor and channel mask (OP_CLEAR_COLOR / OP_CLEAR_DS), copies (copy_b2t / copy_t2b / copy_t2t) with the
 // storage mirror of storage-backed textures, counters (occlusion queries summed from reset to report). The Vulkan side is ours: dynamic rendering, one
 // descriptor set per stage, extended dynamic state, the pool mirrors of vk_mem.c and the images of vk_tex.c, GENERAL as the resting layout of GPU images.
+#include "vk_replay_inst.h"   // first: the names this copy exports (copy 0 here, copy 1 through vk_replay_1.c)
 #include "game_profile.h"
 #include <stdarg.h>
 #include "vk_replay.h"
@@ -234,7 +235,10 @@ static void wb_flush(void) {
 }
 
 // ---------- Occlusion queries: samples counted from a reset to each report, summed on the CPU when the GPU is done (in submission order) ----------
-static _Atomic uint8_t g_qbusy[NQ]; static uint32_t g_qnext; static uint64_t g_vis_acc;
+// g_vis_acc: the samples passed from a reset to each report, summed as the queries complete. One sum for both replay copies (vk_replay_select.c): the
+// game's count runs across submissions, and the two copies' completion work runs on the one completion thread in timeline order, as in the serial replay
+static _Atomic uint8_t g_qbusy[NQ]; static uint32_t g_qnext; extern uint64_t vkr_vis_acc;
+#define g_vis_acc vkr_vis_acc
 typedef struct { int kind; uint32_t q; uint64_t addr; } qpost;   // kind 0 add the result of q, 1 reset, 2 report into addr
 static void q_post_run(void *arg) {
     qpost *p = arg;
@@ -2141,17 +2145,23 @@ static void clear_tex(const p_clear_tex *c) {
 // submission is not in memory yet (it lands when the GPU completes), so it counts here with its known counter 0; a samples-passed result is known only then, and a condition on it
 // keeps drawing. Without this the second clear ran and wiped the lit scene between the forward pass and the sky: the title's ground, buildings and kart came out black
 static uint64_t *g_rc_pend; static uint32_t g_rc_npend, g_rc_pcap;   // timestamp reports replayed in this submission
-static uint64_t *g_rc_occ; static uint32_t g_rc_ocap, g_rc_on;       // addresses ever written by another report (open addressing, a power of two)
-static int rc_occ_has(uint64_t a) { if (!g_rc_ocap) return 0; for (uint32_t i = (uint32_t)(a >> 4) & (g_rc_ocap - 1);; i = (i + 1) & (g_rc_ocap - 1)) { if (g_rc_occ[i] == a) return 1; if (!g_rc_occ[i]) return 0; } }
+// Addresses ever written by another report (open addressing, a power of two). One table for both replay copies (vk_replay_select.c defines it): a
+// render condition in one copy on an address the other reported must see it as unknown, as the serial replay does. It only grows
+extern uint64_t *vkr_rc_occ; extern uint32_t vkr_rc_ocap, vkr_rc_on; extern SRWLOCK vkr_rc_lk;
+static int rc_occ_has_l(uint64_t a) { if (!vkr_rc_ocap) return 0; for (uint32_t i = (uint32_t)(a >> 4) & (vkr_rc_ocap - 1);; i = (i + 1) & (vkr_rc_ocap - 1)) { if (vkr_rc_occ[i] == a) return 1; if (!vkr_rc_occ[i]) return 0; } }
+static int rc_occ_has(uint64_t a) { AcquireSRWLockShared(&vkr_rc_lk); int r = rc_occ_has_l(a); ReleaseSRWLockShared(&vkr_rc_lk); return r; }
 static void rc_occ_add(uint64_t a) {
-    if (rc_occ_has(a)) return;
-    if ((g_rc_on + 1) * 2 > g_rc_ocap) {
-        uint32_t oc = g_rc_ocap, nc = oc ? oc * 2 : 4096; uint64_t *old = g_rc_occ, *t = calloc(nc, 8);
-        for (uint32_t k = 0; k < oc; k++) if (old[k]) { uint32_t i = (uint32_t)(old[k] >> 4) & (nc - 1); while (t[i]) i = (i + 1) & (nc - 1); t[i] = old[k]; }
-        g_rc_occ = t; g_rc_ocap = nc; free(old);
+    AcquireSRWLockExclusive(&vkr_rc_lk);
+    if (!rc_occ_has_l(a)) {
+        if ((vkr_rc_on + 1) * 2 > vkr_rc_ocap) {
+            uint32_t oc = vkr_rc_ocap, nc = oc ? oc * 2 : 4096; uint64_t *old = vkr_rc_occ, *t = calloc(nc, 8);
+            for (uint32_t k = 0; k < oc; k++) if (old[k]) { uint32_t i = (uint32_t)(old[k] >> 4) & (nc - 1); while (t[i]) i = (i + 1) & (nc - 1); t[i] = old[k]; }
+            vkr_rc_occ = t; vkr_rc_ocap = nc; free(old);
+        }
+        uint32_t i = (uint32_t)(a >> 4) & (vkr_rc_ocap - 1); while (vkr_rc_occ[i]) i = (i + 1) & (vkr_rc_ocap - 1);
+        vkr_rc_occ[i] = a; vkr_rc_on++;
     }
-    uint32_t i = (uint32_t)(a >> 4) & (g_rc_ocap - 1); while (g_rc_occ[i]) i = (i + 1) & (g_rc_ocap - 1);
-    g_rc_occ[i] = a; g_rc_on++;
+    ReleaseSRWLockExclusive(&vkr_rc_lk);
 }
 static void rc_note(uint64_t a, int timestamp) {
     if (!timestamp) { rc_occ_add(a); return; }
@@ -2329,6 +2339,7 @@ uint64_t vkr_rt_kept(uint64_t *binds) { *binds = g_rt_binds; uint64_t k = g_rt_k
 #endif
 static p_set_rt g_rt_unbind; static uint64_t g_rt_unbind_kept, g_rt_unbind_real;
 static void set_rt(const p_set_rt *r);
+static void rt_state(const p_set_rt *r, int note);
 static void rt_unbind_apply(void) { if (!g_rt_unbound) return; g_rt_unbound = 0; g_rt_unbind_real++; g_rt_applying = 1; set_rt(&g_rt_unbind); g_rt_applying = 0; }
 static void set_rt(const p_set_rt *r) {
     int ubk_ = vkc_int("rt_unbind_keep", RT_UNBIND_KEEP_DEFAULT); if (ubk_ == 2) ubk_ = (int)(g_frame_no & 1);   // 2: odd frames only (a test: neighbouring frames compared)
@@ -2348,11 +2359,14 @@ static void set_rt(const p_set_rt *r) {
             char hx[400]; int o = 0; for (size_t k = 0; a && k < nb && o < 380; k++) if (a[k] != b[k]) o += snprintf(hx + o, sizeof hx - o, " +%zu:%02x>%02x", k, b[k], a[k]);
             VKLOG("rtwhy: bind %d targets (open pass %d, depth %d): %s;%s", r->n, S->nrt, S->has_dt, g_rtw_name[w & 15], o ? hx : ""); } }
     PASS_END(); P.valid = 0;
+    rt_state(r, 1);
+}
+static void rt_state(const p_set_rt *r, int note) {   // the queue state's targets from a bind (set_rt; state_walk, note 0: no readback noted)
     S->nrt = r->n > 8 ? 8 : r->n < 0 ? 0 : r->n;
     memset(S->has_ct, 0, sizeof S->has_ct);
     for (int i = 0; i < S->nrt; i++) {
         const tex_t *t = snap(r->color[i]);
-        if (t) { S->ct[i] = *t; S->has_ct[i] = 1; rt_readback_note(t, &r->cview[i], r->has_cview[i]); }
+        if (t) { S->ct[i] = *t; S->has_ct[i] = 1; if (note) rt_readback_note(t, &r->cview[i], r->has_cview[i]); }
         S->cview[i] = r->cview[i]; S->has_cview[i] = r->has_cview[i];
     }
     const tex_t *d = snap(r->depth);
@@ -2406,8 +2420,13 @@ static void bad_record(const uint8_t *p, op_hdr h, const char *why) {
 static int g_shader_wait_ms;
 static void shader_wait(const prog_t *pr, const uint8_t **scan);
 
+// One submission split between the two copies (hle_nvn.c split_pick): this copy's walk of its first list ends at g_stop_at, a record at the list's
+// own level, where the other copy goes on (vkr_exec_stop; NULL: to OP_END). The state walk stops at the same record
+static const uint8_t *g_stop_at;
+void vkr_exec_stop(const void *stop) { g_stop_at = (const uint8_t *)stop; }
 static int walk(const uint8_t *p, int depth, uint64_t *budget, const uint8_t **scan) {
     for (;;) {
+        if (!depth && p == g_stop_at) { g_stop_at = NULL; return 0; }
         op_hdr h; memcpy(&h, p, sizeof h);
         if (!(*budget)--) { bad_record(p, h, "more than 16M records in one list (a JUMP loop?)"); return -1; }
         if (h.op >= OP_COUNT_ || h.size < 8 || (h.size & 7) || (h.op != OP_END && h.size > (64u << 20))) { bad_record(p, h, "a malformed record"); return -1; }
@@ -2452,6 +2471,54 @@ static int walk(const uint8_t *p, int depth, uint64_t *budget, const uint8_t **s
         p += h.size;
     }
 }
+// ---------- The state walk (NXRT_VK_PARALLEL, vk_replay_select.c) ----------
+// A submission's records with only their effect on the queue state: the second translation worker starts the next submission from the state this
+// one leaves, without waiting for this one's translation. Binds and state records as state_op does them, push constants, target binds applied at
+// once (a pending unbind of rt_unbind_keep is made real, which leaves the same state for the next submission's first bind). Draws, dispatches,
+// copies, clears, events, counters and barriers have no effect on the state and are passed over. The render condition starts again with each
+// submission (vkr_sub_begin)
+static int state_walk(const uint8_t *p, int depth, uint64_t *budget) {
+    for (;;) {
+        if (!depth && p == g_stop_at) return 1;   // (the caller clears it)
+        op_hdr h; memcpy(&h, p, sizeof h);
+        if (!(*budget)--) return -1;
+        if (h.op >= OP_COUNT_ || h.size < 8 || (h.size & 7) || (h.op != OP_END && h.size > (64u << 20))) return -1;
+        const uint8_t *a = p + 8;
+        switch (h.op) {
+        case OP_END: return 0;
+        case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!t) return -1; p = t; continue; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth >= 8 || !t) return -1; if (state_walk((const uint8_t *)(uintptr_t)t, depth + 1, budget)) return -1; break; }
+        case OP_SET_RT: rt_state((const p_set_rt *)a, 0); break;
+        case OP_PUSH_CONST: { const p_push_const *r = (const p_push_const *)a; if ((uint32_t)r->offset + r->size <= DMSH_PUSH_SIZE) memcpy(S->push[r->compute != 0] + r->offset, r->data, r->size); break; }
+        case OP_RESET_COUNTER: { uint64_t t; memcpy(&t, a, 8); if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) S->vis_on = 1; break; }   // (reset_counter's effect on the state)
+        case OP_BEGIN: case OP_SIGNAL_EVENT: case OP_WAIT_EVENT: case OP_REPORT_COUNTER: case OP_FENCE_SYNC: case OP_COPY_B2B: case OP_UPDATE_UB:
+        case OP_CLEAR_BUF: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_BARRIER: case OP_COPY_B2T: case OP_COPY_T2B:
+        case OP_COPY_T2T: case OP_CLEAR_TEX: case OP_DRAW_TEX: case OP_RENDER_COND: case OP_TF_BIND: break;
+        default: state_op(h.op, a); break;
+        }
+        p += h.size;
+    }
+}
+// The queue state of serial after the submission's command lists h[0..n) (this copy's state for serial is advanced in place; vkr_state_put first)
+void vkr_state_walk(uint64_t serial, const uint64_t *h, int n, const void *stop) {   // stop: a record of h[n-1] the walk ends at (NULL: its end)
+    rs *keep = S; S = rs_get(serial); g_rt_unbound = 0;
+    uint64_t budget = 1u << 24;
+    for (int i = 0; i < n; i++) {
+        g_stop_at = i == n - 1 ? (const uint8_t *)stop : NULL;
+        int r = h[i] ? state_walk((const uint8_t *)(uintptr_t)h[i], 0, &budget) : 0;
+        if (r < 0 || (r == 0 && stop && i == n - 1)) { RED_ONCE(132, "parallel translation: a command list the state walk could not follow, or its split point was not in it"); break; }
+    }
+    g_stop_at = NULL; S = keep;
+}
+// A queue's state as one copy holds it, for another copy (the same layout: both are this file): the bindings, and an unbind rt_unbind_keep holds
+typedef struct { rs st; int rt_unbound; p_set_rt rt_unbind; } rs_xfer;
+size_t vkr_state_size(void) { return sizeof(rs_xfer); }
+void vkr_state_get(uint64_t serial, void *out) { rs_xfer *x = out; x->st = *rs_get(serial); x->rt_unbound = g_rt_unbound; x->rt_unbind = g_rt_unbind; }
+void vkr_state_put(uint64_t serial, const void *in) {
+    const rs_xfer *x = in; rs *d = rs_get(serial); struct rs *next = d->next;
+    *d = x->st; d->next = next; g_rt_unbound = x->rt_unbound; g_rt_unbind = x->rt_unbind;
+}
+
 // ---------- Waiting for shaders (first sessions: the live translator still filling the cache) ----------
 // A draw whose shader is not translated yet is skipped (nxs_rt.c). Most of the time it appears 1-2 s later, but work the game does once (lighting and
 // reflection captures when a level loads) then stays wrong for the whole session. When replay first binds a program that needs a translation,
@@ -2524,6 +2591,7 @@ void vkr_exec(const uint8_t *handle) {
     ULONG64 c0 = 0, c1 = 0; QueryThreadCycleTime(GetCurrentThread(), &c0); uint64_t w0 = now_ns();
 #endif
     PH0(); walk(handle, 0, &budget, &scan); PH1(PH_EXEC);
+    if (g_stop_at) { g_stop_at = NULL; RED_ONCE(133, "parallel translation: a split point the walk never reached (the list was replayed to its end)"); }
 #ifdef _WIN32
     QueryThreadCycleTime(GetCurrentThread(), &c1); g_exec_cyc += c1 - c0; g_exec_ns += now_ns() - w0;
 #endif
@@ -2555,7 +2623,7 @@ static void sub_open_rest(void) {
 }
 static void split_now(void);
 static void maybe_split(void) {
-    if (!g_split_ms || (P.open && !g_rt_unbound)) return;
+    if (!g_split_ms || (P.open && !g_rt_unbound) || !vks_may_split()) return;   // (a parallel worker's submission waiting for an earlier one does not split)
     uint64_t now = now_ns(); if (now - g_split_t < (uint64_t)g_split_ms * 1000000) return;
     if (g_rt_unbound) rt_unbind_apply();   // rt_unbind_keep: the GPU gets the work recorded so far as before; the merge goes on after the split
     split_now();

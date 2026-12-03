@@ -280,3 +280,12 @@ int gfx_tex_gpu_owned(uint64_t serial) { (void)serial; return 0; }
 void gfx_prog_release(prog_t *p) { (void)p; atomic_fetch_add(&g_n.progs_released, 1); }
 
 #include "gfx_ops_table.h"
+
+// Parallel translation: one worker here
+int gfx_parallel(void) { return 0; }
+void gfx_worker(int w) { (void)w; }
+void gfx_order(uint64_t ticket) { (void)ticket; }
+void gfx_state_copy(int from, int to, uint64_t serial) { (void)from; (void)to; (void)serial; }
+void gfx_state_walk(int w, uint64_t serial, const uint64_t *h, int n, const void *stop) { (void)w; (void)serial; (void)h; (void)n; (void)stop; }
+void gfx_exec_stop(const void *stop) { (void)stop; }
+void gfx_on_commit(gfx_commit_fn fn, void *arg) { (void)fn; (void)arg; }

@@ -594,7 +594,7 @@ static int init_fill(const tex_t *t, const vkt_image *im) {
 
 // Records into the submission being recorded, or into a one-shot when there is none (submitted and waited for at the end)
 static VkCommandBuffer cb_get(int *once) { VkCommandBuffer cb = vks_upload_cb(); *once = 0; if (!cb && vks_owner() < 0) { cb = vk_once_begin(); *once = 1; } return cb; }
-static void cb_put(VkCommandBuffer cb, int once) { if (once) vk_once_end(cb); }
+static void cb_put(VkCommandBuffer cb, int once) { if (once) vk_once_end(cb); else if (cb) vks_upload_done(); }
 
 // Uploads a storage-backed image when its pages were written since its last upload (nxnative's order: stamp, protect, then read). Caller holds g_lk
 static void refresh(vkt_image *im, const tex_t *t) {
@@ -1079,11 +1079,11 @@ static void on_ready(vka_key k, const uint8_t *bc7, size_t size, void *user) {
     g_ready_key[g_nready] = k; g_ready_data[g_nready] = malloc(size); memcpy(g_ready_data[g_nready], bc7, size); g_ready_size[g_nready] = size; g_nready++;
 }
 void vkt_in_submission(void) {
+    AcquireSRWLockExclusive(&g_lk);   // (the ready list is shared by both translation workers; before the upload buffer's lock, the texture paths' order)
     vka_poll(on_ready, NULL, 16);
-    if (!g_nready) return;
+    if (!g_nready) { ReleaseSRWLockExclusive(&g_lk); return; }
     VkCommandBuffer cb = vks_upload_cb();
-    if (!cb) return;
-    AcquireSRWLockExclusive(&g_lk);
+    if (!cb) { ReleaseSRWLockExclusive(&g_lk); return; }
     for (int r = 0; r < g_nready && vkm_budget_left(); ) {
         int used = 0;
         for (int u = 0; u < g_nupg; ) {
@@ -1107,6 +1107,7 @@ void vkt_in_submission(void) {
         (void)used;
         free(g_ready_data[r]); g_ready_key[r] = g_ready_key[g_nready - 1]; g_ready_data[r] = g_ready_data[g_nready - 1]; g_ready_size[r] = g_ready_size[g_nready - 1]; g_nready--;
     }
+    vks_upload_done();
     ReleaseSRWLockExclusive(&g_lk);
 }
 

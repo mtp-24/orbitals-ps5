@@ -9,9 +9,14 @@ extern "C" {
 
 int vks_init(void);
 void vks_shutdown(void);
-void vks_begin(void);                         // gfx_sub_begin (the caller holds the NVN submit lock)
+void vks_begin(void);
+void vks_order(uint64_t ticket);   // NXRT_VK_PARALLEL: the calling worker's submission commits in ticket order (0: no order); set after vks_begin
+int vks_may_split(void);
+void vks_on_commit(void (*fn)(void *, uint64_t), void *arg);   // called with the calling worker's next submission's value once it is committed (it may be parked: vks_commit)
+uint64_t vks_recording_seq_of(int copy);   // the take sequence of the submission the caller records with that replay copy, 0 when it records none           // 0 while the calling worker's submission waits for an earlier ticket: it may not commit a part yet                         // gfx_sub_begin (the caller holds the NVN submit lock)
 VkCommandBuffer vks_cb(void);                 // the main command buffer of the submission being recorded (the replay's)
-VkCommandBuffer vks_upload_cb(void);          // its upload command buffer: runs first, with a transfer -> everything barrier at its end
+VkCommandBuffer vks_upload_cb(void);          // (not NULL: vks_upload_done once the uploads are recorded)
+void vks_upload_done(void);          // its upload command buffer: runs first, with a transfer -> everything barrier at its end
 uint64_t vks_recording_seq_here(void);         // this thread's NVN recording, or 0
 uint64_t vks_take_seq(void);                   // slots taken for recording so far (vk_retire)
 uint64_t vks_oldest_recording(uint64_t *assigned);   // the take number of the oldest slot still recording (UINT64_MAX: none), and the value assigned so far

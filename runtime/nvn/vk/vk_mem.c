@@ -268,7 +268,7 @@ void vkm_budget_take(uint64_t n) { g_budget_used += n; }
 // ---------- Pools ----------
 static int pool_cmp(const void *a, const void *b) { uintptr_t x = (*(pool_t_ *const *)a)->lo, y = (*(pool_t_ *const *)b)->lo; return x < y ? -1 : x > y; }
 typedef struct { pool_t_ *pool; uintptr_t next_start; uint64_t seq; uint32_t generation; } pool_route;
-static pool_route g_pool_route[256];   // only the replay thread populates these
+static pool_route g_pool_route_c[2][256];   // only the replay threads populate these, each its own (swr_tls.vkr: the replay copy, NXRT_VK_PARALLEL)
 static inline int route_matches(const pool_route *route, uintptr_t a, uint64_t len, uint32_t generation) {
     // A cached winner applies only up to the next start. In an overlap, a later pool can otherwise win the same lookup.
     return route->generation == generation && route->pool && a >= route->pool->lo && a < route->next_start &&
@@ -673,7 +673,7 @@ static uint64_t pool_sync(pool_t_ *p, uint64_t p0, uint64_t p1, VkCommandBuffer 
 // used again (thousands of descriptor sets bind the same few) skips the pool lookup and its lock: gamectl set use_fast 0 (NXRT_VK_USE_FAST=0) looks them up every time
 // NXRT_VK_SEEN_BITS controls the table size (2^13 by default).
 typedef struct { uint64_t addr, len, gen; uint32_t ep, pgen; VkBuffer buf; VkDeviceSize off; pool_t_ *pool; } seen_t;   // pool: whose pages to look at when guest memory has changed since
-static seen_t *g_seen; static unsigned g_seen_mask;
+static seen_t *g_seen_c[2]; static unsigned g_seen_mask;   // per replay copy, as g_pool_route_c
 static int g_use_fast = -1;
 static uint64_t s_use_hit, s_use_calls, s_use_synced, s_use_keymiss;   // the recording thread's vkm_use calls, fast-path hits, those that ran pool_sync, and those whose slot held another range
 void vkm_use_counts(uint64_t *calls, uint64_t *hits, uint64_t *synced) { *calls = s_use_calls; *hits = s_use_hit; *synced = s_use_synced; }
@@ -714,17 +714,11 @@ static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *of
             return 1;
         }
     }
-    if (g_use_fast < 0) {
-        g_use_fast = vkc_int("use_fast", 1);
-        int bits = vkc_int("seen_bits", 13); if (bits < 13) bits = 13; if (bits > 20) bits = 20;   // 16 measured: fewer slot misses (14.6k -> 8.2k a frame) but no faster (the table leaves the cache)
-        g_seen = calloc((size_t)1 << bits, sizeof *g_seen); g_seen_mask = (1u << bits) - 1;
-        if (!g_seen) { g_seen = calloc(8192, sizeof *g_seen); g_seen_mask = 8191; }
-        if (!g_seen) abort();
-    }
+    const int c = swr_tls_get()->vkr & 1; seen_t *const g_seen = g_seen_c[c];   // (vkm_init made both)
     s_use_calls++;
     unsigned h = (unsigned)((((addr >> 4) * 0x9E3779B97F4A7C15ull) ^ (len * 0x85EBCA6Bull)) >> 32) & g_seen_mask;
     if (g_seen[h].addr != addr || g_seen[h].len != len) s_use_keymiss++;
-    uint64_t seq = vks_recording_seq_here();
+    uint64_t seq = vks_recording_seq_of(c);
     int recording = seq != 0;
     uint32_t pgen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
     if (recording && g_use_fast && g_seen_on && g_seen[h].addr == addr && g_seen[h].len == len && g_seen[h].pgen == pgen && g_seen[h].buf) {
@@ -748,7 +742,7 @@ static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *of
         }
     }
     VkBuffer b_; VkDeviceSize o_; if (!buf) buf = &b_; if (!off) off = &o_;
-    pool_route *route = recording ? &g_pool_route[(addr >> 16) & 255] : NULL;
+    pool_route *route = recording ? &g_pool_route_c[c][(addr >> 16) & 255] : NULL;
     uint64_t span = len ? len : 1;
     pool_t_ *p;
     int ok;
@@ -790,7 +784,7 @@ static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *of
         s_use_hit++;
     } else {
         atomic_fetch_add(&s_sync, 1); s_use_synced++;
-        pool_sync(p, p0, p1, vks_upload_cb(), UINT64_MAX, NULL);
+        { VkCommandBuffer ucb = vks_upload_cb(); pool_sync(p, p0, p1, ucb, UINT64_MAX, NULL); if (ucb) vks_upload_done(); }
         gen = nvn_dirty_now();
     }
     g_seen[h] = (seen_t){.addr = addr, .len = len, .gen = gen, .ep = ep, .pgen = pgen, .buf = *buf, .off = *off, .pool = p};
@@ -818,6 +812,7 @@ uint64_t vkm_sync_all(void) {
     }
     ReleaseSRWLockShared(&g_lk);
     atomic_fetch_add(&s_sync, 1);
+    vks_upload_done();
     return total;
 }
 
@@ -878,11 +873,19 @@ static void gpu_pending(uint64_t a, uint64_t len, int d) {
 // changed (GPU comparison). A dispatch range's record (kinds 3 and 5) is made before its shader with its plan, its post room (tok) and, with wb_gpu 2,
 // the CPU check's block masks (mask, nblk of them), so nothing after the shader can fail for want of memory
 typedef struct { uint64_t addr, len; VkBuffer buf; vk_alloc mem; const uint8_t *cpu; uint32_t fill; int kind; uint64_t base_at, after_at, ring_end, out_at, nblk;
-                 VkBuffer pb; VkDeviceSize po; uint64_t tok; wbp_t plan; uint64_t mask[]; } wb_t;
+                 VkBuffer pb; VkDeviceSize po; uint64_t tok; wbp_t plan; uint8_t copy; uint64_t mask[]; } wb_t;   // copy: whose ring (the replay copy that took its room)
 // A dispatch's written range, before and after, in a ring of cached memory (kind 3). A storage buffer is written in part: the shader's bytes are the words that differ, and only they reach guest
 // memory, so what the CPU wrote in the same range while the GPU worked stays (nxnative's unified memory has no such copy; Eden's buffer cache keeps the same two apart by the byte)
 enum { WR_SIZE = 256u << 20 };
-static VkBuffer g_wr; static vk_alloc g_wr_mem; static wring_t g_ring = {WR_SIZE}; static int g_wr_state;
+// The host ring, one per replay copy (NXRT_VK_PARALLEL, vk_replay_select.c): a ring's head belongs to one recording thread and its landings run in the
+// order its room was taken, which two workers committing in turn would not keep in one ring. Recording uses the calling thread's (the names below);
+// a landing uses its record's (w->copy)
+static VkBuffer g_wr_c[2]; static vk_alloc g_wr_mem_c[2]; static wring_t g_ring_c[2] = {{WR_SIZE}, {WR_SIZE}}; static int g_wr_state_c[2];
+static inline int wcopy(void) { return swr_tls_get()->vkr & 1; }
+#define g_wr (g_wr_c[wcopy()])
+#define g_wr_mem (g_wr_mem_c[wcopy()])
+#define g_ring (g_ring_c[wcopy()])
+#define g_wr_state (g_wr_state_c[wcopy()])
 static int wr_init(void) {
     if (g_wr_state) return g_wr_state > 0;
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, WR_SIZE, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
@@ -900,7 +903,7 @@ static int wr_take(uint64_t n, uint64_t *at) { return wr_init() && wring_take(&g
 static uint64_t g_wr_end(void) { return wring_end(&g_ring); }
 // The words that differ between base and after reach guest memory, page by page; a page the shader left alone is not touched (a touch sends it to the device again)
 static void wr_land(wb_t *w) {
-    const uint32_t *b = (const uint32_t *)((const uint8_t *)g_wr_mem.map + w->base_at), *a = (const uint32_t *)((const uint8_t *)g_wr_mem.map + w->after_at);
+    const uint32_t *b = (const uint32_t *)((const uint8_t *)g_wr_mem_c[w->copy].map + w->base_at), *a = (const uint32_t *)((const uint8_t *)g_wr_mem_c[w->copy].map + w->after_at);
     uint32_t *g = (uint32_t *)(uintptr_t)w->addr; uint64_t n = w->len / 4, changed = 0, kept = 0;
     // the shader's words go to guest memory, then to the page shadows (guest memory as the device has it). Only a page whose base and after differ has such
     // words, so the shadows are updated right after that page, under a short lock, instead of a second walk over every word of the range (an 8 MB storage
@@ -956,7 +959,7 @@ static int wd_init(void) {
 }
 // The records of wb_diff.comp into guest memory and the page shadows (wr_land's two steps, for the changed words only)
 static int wd_land(wb_t *w) {
-    const uint32_t *o = (const uint32_t *)((const uint8_t *)g_wr_mem.map + w->out_at), *r = o + 4;
+    const uint32_t *o = (const uint32_t *)((const uint8_t *)g_wr_mem_c[w->copy].map + w->out_at), *r = o + 4;
     uint32_t n = o[0]; uint32_t *g = (uint32_t *)(uintptr_t)w->addr; uint64_t changed = 0;
     if (n > w->nblk) {
         static _Atomic int reported;
@@ -970,7 +973,7 @@ static int wd_land(wb_t *w) {
         return 0;
     }
     if (w->after_at != UINT64_MAX) {   // wb_gpu 2: the CPU's comparison of the whole range, block by block, against the records
-        const uint32_t *a = (const uint32_t *)((const uint8_t *)g_wr_mem.map + w->after_at), *b = (const uint32_t *)((const uint8_t *)g_wr_mem.map + w->base_at);
+        const uint32_t *a = (const uint32_t *)((const uint8_t *)g_wr_mem_c[w->copy].map + w->after_at), *b = (const uint32_t *)((const uint8_t *)g_wr_mem_c[w->copy].map + w->base_at);
         uint64_t nw = w->len / 4, *mask = w->mask, bad = 0;   // (made with the record, zeroed)
         for (uint32_t k = 0; k < n; k++) { const uint32_t *q = r + 68ull * k; if (q[0] >= w->nblk) { bad++; continue; } mask[q[0]] = (uint64_t)q[2] << 32 | q[1];
             for (int j = 0; j < 64; j++) if ((mask[q[0]] >> j & 1) && q[4 + j] != a[64ull * q[0] + j]) { bad++; break; } }
@@ -1046,6 +1049,7 @@ static void wd_emit(VkCommandBuffer cb, wb_t *w, VkBuffer bb) {
 // n-th range that could take it gets the host plan
 static VkBuffer g_wrd; static vk_alloc g_wrd_mem; static int g_wrd_state;
 static int wbd_on(void) { static int v = -1; if (v < 0) v = vkc_int("wb_base_device", 0); return v; }
+int vkm_parallel_ok(void) { return !wbd_on(); }   // NXRT_VK_PARALLEL: the device snapshot ring (g_wrd) is one, used by one recording thread
 static int wrd_init(void) {
     if (g_wrd_state) return g_wrd_state > 0;
     g_wrd_state = -1;
@@ -1076,7 +1080,7 @@ static void wblog(const char *what, uint64_t addr, uint64_t len, int kind, uint6
     static volatile LONG n; if (!wblog_min() || len < (uint64_t)wblog_min() || (what[0] == 'r' && !vkc_int("wblog_rec", 0)) || (what[0] == 'l' && !changed) || InterlockedIncrement(&n) > 100000) return;
     VKLOG("wblog: %s frame %llu addr %#llx len %#llx kind %d changed %llu", what, (unsigned long long)g_frame, (unsigned long long)addr, (unsigned long long)len, kind, (unsigned long long)changed); }
 static void wb_release(wb_t *w) {
-    if (w->kind >= 3) wring_released(&g_ring, w->ring_end);
+    if (w->kind >= 3) wring_released(&g_ring_c[w->copy], w->ring_end);
     { VTR0(); gpu_pending(w->addr, w->len, -1); VTR1("write-back: gpu_pending release"); }
     if (w->buf) { vkDestroyBuffer(g_vk.dev, w->buf, NULL); vk_free_mem(&w->mem); }
     free((void *)w->cpu);
@@ -1085,13 +1089,13 @@ static void wb_release(wb_t *w) {
 static void wb_land(void *arg) {
     wb_t *w = arg;
     if (atomic_load(&g_vk.lost)) { wb_release(w); return; }
-    if (wblog_min() && w->kind != 3) { uint64_t ch = 0; const uint8_t *src = w->kind == 4 ? (const uint8_t *)g_wr_mem.map + w->after_at : w->kind == 0 ? (const uint8_t *)w->mem.map : w->kind == 1 ? (const uint8_t *)w->cpu : NULL;
+    if (wblog_min() && w->kind != 3) { uint64_t ch = 0; const uint8_t *src = w->kind == 4 ? (const uint8_t *)g_wr_mem_c[w->copy].map + w->after_at : w->kind == 0 ? (const uint8_t *)w->mem.map : w->kind == 1 ? (const uint8_t *)w->cpu : NULL;
         if (src) { const uint8_t *g = (const uint8_t *)(uintptr_t)w->addr; for (uint64_t i = 0; i < w->len; i++) ch += src[i] != g[i]; } wblog("land", w->addr, w->len, w->kind, ch); }
     int landed = 1;
     if (w->kind == 5) { VTR0(); landed = wd_land(w); VTR1("write-back: changed words into guest memory (wd_land)"); }
     else if (w->kind == 3) wr_land(w);
     else if (w->kind == 4) {   // the whole range, page by page: a page that came back unchanged is not written, so it is not sent to the device again
-        const uint8_t *a = (const uint8_t *)g_wr_mem.map + w->after_at; uint8_t *g = (uint8_t *)(uintptr_t)w->addr;
+        const uint8_t *a = (const uint8_t *)g_wr_mem_c[w->copy].map + w->after_at; uint8_t *g = (uint8_t *)(uintptr_t)w->addr;
         for (uint64_t i = 0; i < w->len; ) { uint64_t e = ((((uintptr_t)(g + i)) | (PAGE - 1)) + 1 - (uintptr_t)g); if (e > w->len) e = w->len;
             if (memcmp(a + i, g + i, (size_t)(e - i))) { dm_guest_write_prepare(g + i, (size_t)(e - i)); memcpy(g + i, a + i, (size_t)(e - i)); }
             i = e; }
@@ -1150,7 +1154,7 @@ static void gpu_wrote(uint64_t addr, uint64_t len, int batched) {
     if (!cb || !len || !vkm_addr(addr, len, &pb, &po)) return;
     { uint64_t at;   // through the ring: a buffer and an allocation for each of 400 write-backs a frame cost more than the copies
       if (vkc_int("wb_ring", 1) && wr_take((len + 15) & ~15ull, &at)) {
-          wb_t *r = calloc(1, sizeof *r); r->addr = addr; r->len = len; r->kind = 4; r->after_at = at; r->ring_end = g_wr_end();
+          wb_t *r = calloc(1, sizeof *r); r->addr = addr; r->len = len; r->kind = 4; r->copy = (uint8_t)wcopy(); r->after_at = at; r->ring_end = g_wr_end();
           if (!batched) vk_mem_barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
           VkBufferCopy c = {po, at, len}; vkCmdCopyBuffer(cb, pb, g_wr, 1, &c);
           if (!batched) wb_to_host(cb);
@@ -1176,7 +1180,7 @@ static void wb_plan_drop(wb_t *w) { wbp_release(&g_ring, &w->plan); vks_post_unr
 typedef struct { wb_t *r; int gm; uint64_t len; } wb_make_ctx;
 static int wb_make(void *ctx, const wbp_t *p) {
     wb_make_ctx *m = ctx; uint64_t nm = m->gm >= 2 && p->mode != WBP_CPU ? wbp_nblk(m->len) : 0, tok = 0;
-    wb_t *r = calloc(1, sizeof *r + nm * sizeof r->mask[0]);
+    wb_t *r = calloc(1, sizeof *r + nm * sizeof r->mask[0]); if (r) r->copy = (uint8_t)wcopy();
     if (!r || !(tok = vks_post_reserve())) { free(r); return 0; }
     r->tok = tok; m->r = r; return 1;
 }
@@ -1296,6 +1300,12 @@ void vkm_frame_tick(uint64_t frame) {
 
 int vkm_init(void) {
     InitializeSRWLock(&g_st.lk);
+    {   g_use_fast = vkc_int("use_fast", 1);
+        int bits = vkc_int("seen_bits", 13); if (bits < 13) bits = 13; if (bits > 20) bits = 20;   // 16 measured: fewer slot misses (14.6k -> 8.2k a frame) but no faster (the table leaves the cache)
+        for (int c = 0; c < 2; c++) {
+            g_seen_c[c] = calloc((size_t)1 << bits, sizeof *g_seen_c[c]); g_seen_mask = (1u << bits) - 1;
+            if (!g_seen_c[c]) { bits = 13; g_seen_c[c] = calloc(8192, sizeof *g_seen_c[c]); g_seen_mask = 8191; }
+            if (!g_seen_c[c]) abort(); } }
     const char *e = getenv("NXRT_VK_UPLOAD_MB"); if (e && atoi(e) > 0) g_budget = (uint64_t)atoi(e) << 20;
     e = getenv("NXRT_VK_SCAN_PAGES"); if (e && atoi(e) > 0) g_scan_pages = (uint64_t)atoi(e);
     VkDeviceSize ring = g_budget < (16u << 20) ? (16u << 20) : g_budget > (256u << 20) ? (256u << 20) : g_budget;

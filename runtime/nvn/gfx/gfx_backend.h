@@ -40,6 +40,15 @@ void gfx_sub_copy(uint64_t src, uint64_t dst, uint64_t n);               // Buff
 void gfx_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v);   // Write the event value after completion (0 write / 1 add)
 void gfx_sub_counter(uint64_t addr, uint32_t type);                       // Write the counter record after completion
 uint64_t gfx_sub_commit(void);
+// Parallel translation (NXRT_VK_PARALLEL): two workers translate consecutive submissions of one queue at once; their commits keep the order
+int gfx_parallel(void);                                                  // 1 when the backend has the second worker's state ready
+void gfx_worker(int w);                                                  // the calling thread translates as worker w (0 or 1)
+void gfx_order(uint64_t ticket);                                         // the calling worker's next submission commits in ticket order (0: no order)
+void gfx_state_copy(int from, int to, uint64_t serial);                  // a queue's persistent GPU state from one worker's to the other's
+void gfx_state_walk(int w, uint64_t serial, const uint64_t *h, int n, const void *stop);   // worker w's state of that queue advanced over a submission's lists, untranslated (to stop, a record of the last list, when not NULL)
+void gfx_exec_stop(const void *stop);                                    // the calling worker's gfx_exec ends at this record of the list it starts with (NULL: at its end); one submission split between the workers
+typedef void (*gfx_commit_fn)(void *arg, uint64_t value);
+void gfx_on_commit(gfx_commit_fn fn, void *arg);                         // the calling worker's next gfx_sub_commit tells fn its value once committed (it may be later: a parked ticket)
 
 uint64_t gfx_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)
 int gfx_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout

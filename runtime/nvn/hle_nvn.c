@@ -841,9 +841,10 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
                             !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
     OLOG("QueueInitialize %p", (void *)q); return 1;
 }
+static void par_state_lock(int on, uint64_t serial);   // (parallel translation, below)
 NVN(nvnQueueFinalize, void, NVNqueue *q) {
     aq_drain();
-    pthread_mutex_lock(&g_sub_mu); gfx_queue_forget(((queue_t *)q)->serial); ((queue_t *)q)->magic = 0; pthread_mutex_unlock(&g_sub_mu);
+    pthread_mutex_lock(&g_sub_mu); par_state_lock(1, ((queue_t *)q)->serial); gfx_queue_forget(((queue_t *)q)->serial); ((queue_t *)q)->magic = 0; par_state_lock(0, 0); pthread_mutex_unlock(&g_sub_mu);
 }
 NVN(nvnQueueGetError, NVNqueueGetErrorResult, NVNqueue *q, NVNqueueErrorInfo *info) {
     (void)q; if (info) memset(info, 0, sizeof *info); return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
@@ -1331,21 +1332,34 @@ void dm_gfx_suspend(int on) {
 // submits on both from two threads; NVN orders work on different queues only through syncs, so replaying the two queues' submissions in lock order is one valid order.
 // The first submission's prepare step (gfx_prepare: the prewarm and the pipeline prebuild) submits no GPU work, so it runs under the lock but outside the graphics gate. The lock comes
 // before the gate: a second submission waiting for it must not count as in flight
-static void submit_now(uint64_t serial, int origin_ll, int n, const uint64_t *h) {   // the translation of one submission (the calling thread, or the translation thread)
-    dm_host_mutex_lock(&g_sub_mu);
+// Worker w (parallel translation, NXRT_VK_PARALLEL; 0 otherwise) translates with its own lock: worker 1's submission overlaps worker 0's, the order of their
+// commits is the backend's (ticket, gfx_order; 0: none). Returns the submission's fence value. The texture dirty poll stays with worker 0 (its scan state is one)
+static pthread_mutex_t g_sub_mu1 = PTHREAD_MUTEX_INITIALIZER;
+// The ticket of the latest submission worker 0 has begun (its slot open, vks_begin): worker 1 begins nothing before the submission before its own has,
+// so every upload of worker 1's can go ahead of worker 0's draws (vk_submit.c vks_upload_cb)
+static _Atomic uint64_t g_w0_begun;
+static void w0_wait_begun(uint64_t t) { while (t && atomic_load(&g_w0_begun) < t) plat_sleep_ns(50000); }
+static uint64_t submit_on(int w, uint64_t ticket, gfx_commit_fn done, void *done_arg, uint64_t serial, int origin_ll, int n, const uint64_t *h, const void *stop) {   // done: told the fence once committed; stop: where its last list ends (a split, NULL: its end)
+    pthread_mutex_t *mu = w ? &g_sub_mu1 : &g_sub_mu;
+    dm_host_mutex_lock(mu);
     dm_host_work++; gfx_prepare(); dm_host_work--;
     gfx_enter();
     gfx_queue_activate(serial);
     gfx_set_queue_origin_lower_left(origin_ll);
+    gfx_order(ticket);
     gfx_sub_begin();
-    nvn_ft_poll();
+    if (!w && ticket) atomic_store(&g_w0_begun, ticket);
+    if (!w) nvn_ft_poll();
     gfx_sub_index(h, n);
-    for (int i = 0; i < n; i++) { gfx_exec_rest(h + i + 1, n - i - 1); gfx_exec((const uint8_t *)h[i]); }
+    for (int i = 0; i < n; i++) { gfx_exec_rest(h + i + 1, n - i - 1); if (stop && i == n - 1) gfx_exec_stop(stop); gfx_exec((const uint8_t *)h[i]); }
     gfx_exec_rest(NULL, 0);
-    gfx_sub_commit();
-    pthread_mutex_unlock(&g_sub_mu);
+    if (done) gfx_on_commit(done, done_arg);
+    uint64_t v = gfx_sub_commit();
+    pthread_mutex_unlock(mu);
     gfx_leave();
+    return v;
 }
+static void submit_now(uint64_t serial, int origin_ll, int n, const uint64_t *h) { submit_on(0, 0, NULL, NULL, serial, origin_ll, n, h, NULL); }   // the calling thread, or the translation thread
 
 // ---------- Asynchronous submission (SWR_ASYNC_SUBMIT=1) ----------
 // On the console nvnQueueSubmitCommands hands the commands to the GPU and returns at once; the GPU reads them, and the memory they point at, later. Here the translation
@@ -1375,18 +1389,193 @@ static int aq_on(void) { if (g_aq_on < 0) { const char *e = getenv("SWR_ASYNC_SU
 static int aq_busy(void) { return aq_on() && atomic_load(&g_aq_done) < g_aq_tail; }
 static uint64_t g_aq_tail_peek(void) { return g_aq_tail; }
 static uint64_t g_aq_done_peek(void) { return atomic_load(&g_aq_done); }
+// ---------- Parallel translation (NXRT_VK_PARALLEL=1, gfx_parallel) ----------
+// Most of a co-op frame's draws come in two submissions of one queue (about 1,800 and 2,530 at the spawn view), a near-empty one between them. While the
+// translation thread (worker 0) translates a submission, worker 1 takes the submissions of the same queue that come after it: it starts from the queue
+// state worker 0's submission began with (saved when worker 0 took it), walks that submission's lists for their effect on the state without translating
+// them (gfx_state_walk), then translates its own, in order, its state going on from one to the next. Every submission has a ticket in queue order and
+// commits only after the one before (gfx_order), so the GPU gets them in order. Before worker 0 takes its next op it waits for worker 1 to be idle and
+// takes the state worker 1 left. Ops count as done in queue order (aq_finish). Presents and everything else stay on worker 0
+static int par_on(void) {   // not with NXRT_VK_DEFER: its recording has one producer (vk_defer.c), and worker 1 records into worker 0's upload buffer
+    static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_PARALLEL"), *d = getenv("NXRT_VK_DEFER"); v = e && atoi(e) > 0 && !(d && atoi(d) > 0) && gfx_parallel();
+        if (v) LOG("[nvn] parallel translation: two workers (NXRT_VK_PARALLEL)"); else if (e && atoi(e) > 0) LOG("[nvn] parallel translation: off (NXRT_VK_DEFER is on, or the backend has no second worker)"); } return v; }
+static uint64_t g_ticket_next = 1;   // under g_aq_mu
+static struct {
+    int active; uint64_t seq, serial, ticket; uint64_t *h; int n;   // worker 0's submission in progress (h: its own copy of the list, for worker 1's walk)
+} g_w0;
+static struct { int busy, dirty; uint64_t walked, serial; } g_w1;   // dirty: it translated since worker 0 last took its state; walked: the worker 0 op its state starts from
+static uint8_t g_aq_fin[AQ_N];
+// The queue states of both replay copies (their g_states lists) are read and changed by worker 1 under g_sub_mu1 and by aq_main's hand-offs under
+// g_aq_mu: a queue's finalize (under g_sub_mu) takes both before it frees its state. Order: g_sub_mu, g_sub_mu1, g_aq_mu (a commit's aq_committed
+// takes g_aq_mu under a worker's lock)
+static void par_state_lock(int on, uint64_t serial) {   // serial: the queue being finalized (its pending hand-off from worker 1 is dropped)
+    if (on) { pthread_mutex_lock(&g_sub_mu1); pthread_mutex_lock(&g_aq_mu); if (g_w1.dirty && g_w1.serial == serial) g_w1.dirty = 0; }
+    else { pthread_mutex_unlock(&g_aq_mu); pthread_mutex_unlock(&g_sub_mu1); }
+}
+// ---------- One submission split between the workers (NXRT_VK_SPLIT=1, with NXRT_VK_PARALLEL=1) ----------
+// The two big submissions of a co-op frame arrive about a translation apart, so whole submissions never overlap. A submission of at least
+// SPLIT_MIN draws is cut at a target change (OP_SET_RT at the level of its lists) near half its draws: worker 0 translates up to the cut, worker 1
+// starts from the submission's starting state, walks the records before the cut for their effect on the state, and translates the rest. The two
+// halves commit in ticket order; the op is done when the second half has committed. A cut at a target change ends no pass that would have gone on
+// (the next record starts a new one either way), so the GPU gets no extra pass load/store
+enum { SPLIT_MIN = 1200 };
+// With splits on, worker 1 only ever translates a split's second half: whole submissions after worker 0's (the experiment before, no gain) would carry
+// GPU events and parked slots across the copies
+static int split_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_SPLIT"); v = e && atoi(e) > 0; } return v; }
+// What a cut must not separate, as the walk meets it (any depth): a render condition in force (worker 1 starts with none: vkr_sub_begin), and GPU
+// events: each copy predicts the values its own signals leave (vk_replay.c g_evp), so a submission with any wait is not split, and no cut comes before
+// a signal (worker 0's copy, which translates what follows, would not know it). Draw and dispatch counts weigh the halves
+// Also: a render condition after the cut reading a counter reported before it (the report lands at completion; serial replay knows it is pending,
+// rc_note, worker 1 does not). Records are counted (rec) to place them; final_cond is the last condition of the whole submission (the first pass).
+// Occlusion counting needs no rule: both copies add to one sum on the completion thread (vk_replay.c g_vis_acc), and the state walk sets vis_on
+typedef struct { int cond, waits; uint64_t rec, first_report, last_cond, final_cond, last_signal, final_signal; const tex_t *bind[9]; int nbind; } split_state;
+// A bind of the same targets as the depth-0 bind before it (Unreal's unbind and rebind around each light): the serial replay keeps that pass open
+// (rt_same, rt_unbind_keep), so a cut there would end a pass that goes on
+static int split_same_bind(split_state *ss, const p_set_rt *r) {
+    if (r->n <= 0 && !r->depth) return -1;   // an unbind: not a candidate, the bind before it stays the one to compare with
+    const tex_t *k[9] = {0}; int n = r->n > 8 ? 8 : r->n; for (int i = 0; i < n; i++) k[i] = r->color[i]; k[8] = r->depth;
+    int same = ss->nbind == n && !memcmp(ss->bind, k, sizeof k);
+    memcpy(ss->bind, k, sizeof k); ss->nbind = n; return same;
+}
+static int split_count(const uint8_t *p, int depth, uint64_t *budget, uint32_t *draws, const uint8_t **cut, uint32_t *cut_at, int *cut_list, int list, uint32_t half, split_state *ss) {
+    for (;;) {
+        op_hdr h; memcpy(&h, p, sizeof h);
+        if (!(*budget)--) return -1;
+        if (h.op >= OP_COUNT_ || h.size < 8 || (h.size & 7) || (h.op != OP_END && h.size > (64u << 20))) return -1;
+        const uint8_t *a = p + 8;
+        ss->rec++;
+        switch (h.op) {
+        case OP_END: return 0;
+        case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!t) return -1; p = t; continue; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth >= 8 || !t) return -1; if (split_count((const uint8_t *)(uintptr_t)t, depth + 1, budget, draws, cut, cut_at, cut_list, list, half, ss)) return -1; break; }
+        case OP_SET_RT:   // a cut candidate: a bind of targets (an unbind is merged with the rebind after it, rt_unbind_keep: a cut there would split that pass), with
+                          // nothing in force across it; the one nearest half the draws (the total is known only at the end: a second pass picks)
+            if (split_same_bind(ss, (const p_set_rt *)a) == 0 && !depth && *draws && !ss->cond &&
+                !(ss->first_report && ss->first_report < ss->rec && ss->final_cond > ss->rec) && ss->final_signal < ss->rec &&
+                (!*cut || (*draws > half ? *draws - half : half - *draws) < (*cut_at > half ? *cut_at - half : half - *cut_at))) { *cut = p; *cut_at = *draws; *cut_list = list; }
+            break;
+        case OP_RENDER_COND: { int m = ((const p_render_cond *)a)->mode; ss->cond = m != 2; if (m < 2) ss->last_cond = ss->rec; break; }   // 2: enabled, no condition
+        case OP_REPORT_COUNTER: if (!ss->first_report) ss->first_report = ss->rec; break;
+        case OP_SIGNAL_EVENT: ss->last_signal = ss->rec; break;
+        case OP_WAIT_EVENT: ss->waits++; break;
+        case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_DRAW_TEX: (*draws)++; break;
+        default: break;
+        }
+        p += h.size;
+    }
+}
+// The cut of a submission's lists: the record worker 1 starts at and the list it is in; NULL when it is too small or has no cut near the middle
+static const void *split_pick(const uint64_t *h, int n, int *list, uint32_t *total, uint32_t *before) {
+    uint32_t draws = 0, at = 0; const uint8_t *cut = NULL; int cl = 0; uint64_t budget = 1u << 24; split_state ss = {0};
+    for (int i = 0; i < n; i++) if (h[i] && split_count((const uint8_t *)(uintptr_t)h[i], 0, &budget, &draws, &cut, &at, &cl, i, UINT32_MAX, &ss)) return NULL;
+    *total = draws; if (draws < SPLIT_MIN || ss.waits) return NULL;   // (any wait: its signal may be in either half or an earlier submission of copy 0's)
+    uint64_t last_cond = ss.last_cond, last_signal = ss.last_signal; draws = 0; at = 0; cut = NULL; budget = 1u << 24;
+    ss = (split_state){0}; ss.final_cond = last_cond; ss.final_signal = last_signal;
+    for (int i = 0; i < n; i++) if (h[i] && split_count((const uint8_t *)(uintptr_t)h[i], 0, &budget, &draws, &cut, &at, &cl, i, *total / 2, &ss)) return NULL;
+    if (!cut || at < *total / 4 || at > *total - *total / 4) return NULL;
+    *list = cl; *before = at; return cut;
+}
+static struct { int pending; uint64_t seq, serial, ticket; int origin_ll, n1, n2; uint64_t *h1, *h2; const void *cut; } g_split;   // under g_aq_mu
+static _Atomic uint64_t g_splits, g_split_draws1, g_split_draws2;
+static _Atomic uint64_t g_pairs, g_w1_ns, g_w1_walk_ns, g_w0_sub_ns, g_w0_wait_ns;   // statistics: worker 1 in all / in its walks; worker 0 in its submissions / waiting for worker 1
+static pthread_cond_t g_w1_cv = PTHREAD_COND_INITIALIZER;   // worker 1 became idle
+// op seq is done with fence f; g_aq_done moves over every op done in order. Caller holds g_aq_mu
+static void aq_finish(uint64_t seq, uint64_t f);
+static void aq_committed(void *arg, uint64_t v) {   // a worker's submission committed (gfx_on_commit; a parked one on the thread that committed the one before it)
+    pthread_mutex_lock(&g_aq_mu); aq_finish((uint64_t)(uintptr_t)arg, v); pthread_mutex_unlock(&g_aq_mu);
+}
+static void aq_finish(uint64_t seq, uint64_t f) {
+    g_aq_f[seq % AQ_FN].fence = f; g_aq_f[seq % AQ_FN].seq = seq;
+    g_aq_fin[seq % AQ_N] = 1;
+    uint64_t d = atomic_load(&g_aq_done);
+    while (d < atomic_load(&g_aq_head) && g_aq_fin[(d + 1) % AQ_N]) { g_aq_fin[(d + 1) % AQ_N] = 0; d++; }
+    atomic_store(&g_aq_done, d);
+    pthread_cond_broadcast(&g_aq_done_cv);
+}
+static unsigned __stdcall w1_main(void *arg) {
+    (void)arg; SetThreadDescription(GetCurrentThread(), L"nvn translation 2"); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    gfx_worker(1);
+    uint64_t *wh = NULL; int wcap = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_aq_mu);
+        for (;;) {   // a split's second half, or a submission of worker 0's queue right after what has been taken, while worker 0 is still on its own
+            if (g_split.pending) break;
+            uint64_t next = atomic_load(&g_aq_head) + 1;
+            if (!split_on() && g_w0.active && next <= g_aq_tail && g_aq[next % AQ_N].kind == 1 && g_aq[next % AQ_N].serial == g_w0.serial) break;
+            pthread_cond_wait(&g_aq_cv, &g_aq_mu);
+        }
+        if (g_split.pending) {   // the second half of worker 0's op: from the op's starting state (copy 1 has it), over the first half, then the rest
+            uint64_t sseq = g_split.seq, sserial = g_split.serial, sticket = g_split.ticket; int so = g_split.origin_ll, n1 = g_split.n1, n2 = g_split.n2;
+            uint64_t *h1 = g_split.h1, *h2 = g_split.h2, w0t = g_w0.ticket; const void *cut = g_split.cut;
+            g_split.pending = 0; g_w1.busy = 1;   // (busy since aq_main posted it)
+            g_w1.walked = sseq; g_w1.serial = sserial; g_w1.dirty = 1;   // before its commit ends the op: a queue's finalize then sees the hand-off (par_state_lock)
+            pthread_mutex_unlock(&g_aq_mu);
+            w0_wait_begun(w0t);
+            uint64_t t0 = now_ns();
+            pthread_mutex_lock(&g_sub_mu1); gfx_state_walk(1, sserial, h1, n1, cut); pthread_mutex_unlock(&g_sub_mu1);   // (a queue's finalize takes it: par_state_lock)
+            atomic_fetch_add(&g_w1_walk_ns, now_ns() - t0);
+            submit_on(1, sticket, aq_committed, (void *)(uintptr_t)sseq, sserial, so, n2, h2, NULL);
+            atomic_fetch_add(&g_w1_ns, now_ns() - t0); free(h1); free(h2);
+            pthread_mutex_lock(&g_aq_mu);
+            g_w1.busy = 0;   // (its state is the op's end: walked, serial and dirty were set when it took the half)
+            pthread_cond_broadcast(&g_w1_cv);
+            pthread_mutex_unlock(&g_aq_mu);
+            continue;
+        }
+        uint64_t seq = atomic_load(&g_aq_head) + 1; aop_t op = g_aq[seq % AQ_N]; atomic_store(&g_aq_head, seq);
+        uint64_t ticket = g_ticket_next++;
+        int walk = g_w1.walked != g_w0.seq;   // the first of a run after worker 0's op: from that op's starting state, over its lists
+        uint64_t wseq = g_w0.seq, wserial = g_w0.serial, w0t = g_w0.ticket; int wn = g_w0.n;
+        if (walk) { if (wn > wcap) { wcap = wn; wh = realloc(wh, (size_t)wcap * sizeof *wh); if (!wh) die("parallel translation: no memory"); } memcpy(wh, g_w0.h, (size_t)wn * sizeof *wh); }
+        g_w1.busy = 1;
+        pthread_mutex_unlock(&g_aq_mu);
+        uint64_t t0 = now_ns();
+        if (walk) { pthread_mutex_lock(&g_sub_mu1); gfx_state_walk(1, wserial, wh, wn, NULL); pthread_mutex_unlock(&g_sub_mu1); atomic_fetch_add(&g_w1_walk_ns, now_ns() - t0); }   // (the starting state was put into copy 1 when worker 0 took its op)
+        w0_wait_begun(w0t);
+        submit_on(1, ticket, aq_committed, (void *)(uintptr_t)seq, op.serial, op.origin_ll, op.n, op.h, NULL); free(op.h);   // (done once committed: it may be parked)
+        atomic_fetch_add(&g_w1_ns, now_ns() - t0); atomic_fetch_add(&g_pairs, 1);
+        pthread_mutex_lock(&g_aq_mu);
+        g_w1.walked = wseq; g_w1.serial = op.serial; g_w1.dirty = 1; g_w1.busy = 0;
+        pthread_cond_broadcast(&g_w1_cv);
+        pthread_mutex_unlock(&g_aq_mu);
+    }
+    return 0;
+}
 static unsigned __stdcall aq_main(void *arg) {
     (void)arg; SetThreadDescription(GetCurrentThread(), L"nvn translation"); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #if defined(_WIN32) || defined(__PS5__)   /* the sampling profilers: plat.c, prof_ps5.c */
     { extern void plat_prof_add_focus_thread(HANDLE h); const char *pf = getenv("SWR_PROF_FOCUS"); if (!pf || !*pf) plat_prof_add_focus_thread(GetCurrentThread()); }   /* profile=1 samples it too, and on its own (focus); SWR_PROF_FOCUS=completion: vk_submit.c's completion thread instead */
 #endif
+    int par = par_on();
+    if (par) { uintptr_t th = _beginthreadex(NULL, 0, w1_main, NULL, 0, NULL); if (!th) die("cannot start the second NVN translation thread"); CloseHandle((HANDLE)th); }
     for (;;) {
         pthread_mutex_lock(&g_aq_mu);
-        while (atomic_load(&g_aq_head) == g_aq_tail) pthread_cond_wait(&g_aq_cv, &g_aq_mu);
+        if (par && g_w1.busy) { uint64_t tw = now_ns(); while (g_w1.busy) pthread_cond_wait(&g_w1_cv, &g_aq_mu); atomic_fetch_add(&g_w0_wait_ns, now_ns() - tw); }
+        while (atomic_load(&g_aq_head) == g_aq_tail || (par && g_w1.busy)) pthread_cond_wait(g_w1.busy ? &g_w1_cv : &g_aq_cv, &g_aq_mu);
         uint64_t seq = atomic_load(&g_aq_head) + 1; aop_t op = g_aq[seq % AQ_N]; atomic_store(&g_aq_head, seq);
+        uint64_t ticket = 0;
+        if (par && g_w1.dirty) { g_w1.dirty = 0; gfx_state_copy(1, 0, g_w1.serial); }   // the queue goes on from where worker 1 left it
+        const void *cut = NULL; int n0 = op.n;
+        if (par && op.kind == 1) {
+            ticket = g_ticket_next++;
+            gfx_state_copy(0, 1, op.serial);   // worker 1's starting point for what comes after this op (it walks this op from here)
+            g_w0.seq = seq; g_w0.serial = op.serial; g_w0.ticket = ticket; g_w0.h = op.h; g_w0.n = op.n; g_w0.active = 1;
+            int cl = 0; uint32_t total = 0, before = 0;
+            if (split_on() && (cut = split_pick(op.h, op.n, &cl, &total, &before))) {
+                uint64_t *h1 = malloc((size_t)(cl + 1) * sizeof *h1), *h2 = malloc((size_t)(op.n - cl) * sizeof *h2);
+                if (h1 && h2) {
+                    memcpy(h1, op.h, (size_t)(cl + 1) * sizeof *h1);
+                    h2[0] = (uint64_t)(uintptr_t)cut; memcpy(h2 + 1, op.h + cl + 1, (size_t)(op.n - cl - 1) * sizeof *h2);
+                    g_split = (__typeof__(g_split)){1, seq, op.serial, g_ticket_next++, op.origin_ll, cl + 1, op.n - cl, h1, h2, cut};
+                    g_w1.busy = 1; n0 = cl + 1;   // worker 0: the lists up to the cut's; it waits for worker 1 before its next op (busy)
+                    atomic_fetch_add(&g_splits, 1); atomic_fetch_add(&g_split_draws1, before); atomic_fetch_add(&g_split_draws2, total - before);
+                } else { free(h1); free(h2); cut = NULL; }
+            }
+            pthread_cond_broadcast(&g_aq_cv);
+        }
         pthread_mutex_unlock(&g_aq_mu);
-        uint64_t t0 = now_ns(), c0 = thread_cyc();
-        if (op.kind == 1) { submit_now(op.serial, op.origin_ll, op.n, op.h); free(op.h); }
+        uint64_t t0 = now_ns(), c0 = thread_cyc(), f = 0;
+        if (op.kind == 1) { f = submit_on(0, ticket, par && !cut ? aq_committed : NULL, (void *)(uintptr_t)seq, op.serial, op.origin_ll, n0, op.h, cut); atomic_fetch_add(&g_w0_sub_ns, now_ns() - t0); }   // split: the op is done at the second half's commit
         else if (op.kind == 2) {
             gfx_enter();
             uint64_t tk = gfx_nvn_present(op.t, op.period, op.crop, op.native, op.frame_number, op.submitted_tick, op.guest_ns);
@@ -1395,13 +1584,14 @@ static unsigned __stdcall aq_main(void *arg) {
         }
         atomic_fetch_add(&g_aq_ns, now_ns() - t0); atomic_fetch_add(&g_aq_cyc, thread_cyc() - c0);
         pthread_mutex_lock(&g_aq_mu);
-        g_aq_f[seq % AQ_FN].fence = gfx_last_fence(); g_aq_f[seq % AQ_FN].seq = seq;
+        if (op.kind == 1 && par) { g_w0.active = 0; g_w0.h = NULL; }   // (worker 1 copied the list it walks under this lock)
+        if (op.kind == 1) free(op.h);
         // the real ticket replaces the queued one, under the lock and before the op counts as done: aq_push set the queued one under the same lock, so a
         // present translated before its caller got back cannot be overwritten by its own queued ticket (the window would then wait forever for it)
         if (op.kind == 2 && op.idx >= 0 && op.idx < 4 && op.w->ticket[op.idx] == (AQ_SEQ | seq)) op.w->ticket[op.idx] = op.ticket;
         if (op.kind == 2) g_aq_npres--;
-        atomic_store(&g_aq_done, seq);
-        pthread_cond_broadcast(&g_aq_done_cv);
+        if (!(op.kind == 1 && par)) aq_finish(seq, gfx_last_fence());   // (a worker's submission is done once committed: aq_committed)
+        (void)f;
         pthread_mutex_unlock(&g_aq_mu);
     }
     return 0;
@@ -1414,7 +1604,7 @@ static uint64_t aq_push(const aop_t *op) {   // queues op (waiting while the que
     dm_host_work--;
     uint64_t seq = ++g_aq_tail; g_aq[seq % AQ_N] = *op; g_aq[seq % AQ_N].seq = seq;
     if (op->kind == 2) { g_aq_npres++; if (op->idx >= 0 && op->idx < 4) op->w->ticket[op->idx] = AQ_SEQ | seq; }
-    pthread_cond_signal(&g_aq_cv);
+    pthread_cond_broadcast(&g_aq_cv);   // both translation workers (NXRT_VK_PARALLEL) wait on it
     pthread_mutex_unlock(&g_aq_mu);
     return seq;
 }
@@ -1637,7 +1827,15 @@ static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double que
                                               (unsigned long long)n, (atomic_load(&g_nvn_cyc) - g_st_cyc0) / r / 1e6 / STAT_N, (atomic_load(&g_sync_ns) - g_st_sync0) / 1e6 / STAT_N); }
     if (aq_on()) { static uint64_t pns, pcyc; double r = tsc_per_ns(); uint64_t a = atomic_load(&g_aq_ns), c = atomic_load(&g_aq_cyc);
         if (r > 0) LOG("[nvn] translation thread up to frame %llu: %.2f ms a frame translating (CPU %.2f ms)", (unsigned long long)n, (a - pns) / 1e6 / STAT_N, (c - pcyc) / r / 1e6 / STAT_N);
-        pns = a; pcyc = c; }
+        pns = a; pcyc = c;
+        static uint64_t pp, pw, pk, ps, pq; uint64_t np = atomic_load(&g_pairs), nw = atomic_load(&g_w1_ns), nk = atomic_load(&g_w1_walk_ns), ns = atomic_load(&g_w0_sub_ns), nq = atomic_load(&g_w0_wait_ns);
+        if (np - pp) LOG("[nvn] parallel translation up to frame %llu: worker 1 %.2f ms a frame in its submissions, %.2f ms waiting for worker 2; worker 2 %.2f submissions a frame, %.2f ms a frame (%.2f of it state walks)",
+                         (unsigned long long)n, (ns - ps) / 1e6 / STAT_N, (nq - pq) / 1e6 / STAT_N, (double)(np - pp) / STAT_N, (nw - pw) / 1e6 / STAT_N, (nk - pk) / 1e6 / STAT_N);
+        static uint64_t psp, pd1, pd2; uint64_t nsp = atomic_load(&g_splits), d1 = atomic_load(&g_split_draws1), d2 = atomic_load(&g_split_draws2);
+        if (nsp - psp) LOG("[nvn] split submissions up to frame %llu: %.2f a frame, draws and dispatches %.0f before the cut and %.0f after (worker 2 %.2f ms a frame, worker 1 waited %.2f ms for it)",
+                           (unsigned long long)n, (double)(nsp - psp) / STAT_N, (double)(d1 - pd1) / (nsp - psp), (double)(d2 - pd2) / (nsp - psp), (nw - pw) / 1e6 / STAT_N, (nq - pq) / 1e6 / STAT_N);
+        psp = nsp; pd1 = d1; pd2 = d2;
+        pp = np; pw = nw; pk = nk; ps = ns; pq = nq; }
     g_st_n = 0;
 }
 // The NVN calls of one frame (present to present): how many functions and calls, by name for frames 2 and 3 and every 3000th

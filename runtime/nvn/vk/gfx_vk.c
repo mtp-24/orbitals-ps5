@@ -106,10 +106,12 @@ void gfx_res_counts(uint32_t tick, const char *why) {
 }
 
 // ---------- Submissions ----------
-static sync_t **g_syncs; static int g_nsync, g_csync;   // fences recorded by this submission: they get its value at the commit
+// fences recorded by the submission being recorded: they get its value at the commit. One set per replay copy (vk_replay_select.c, NXRT_VK_PARALLEL)
+static struct { sync_t **syncs; int nsync, csync; unsigned long long sub_t0, fence_t0; void (*fn)(void *, uint64_t); void *arg; } g_sc[2];
+#define SC (g_sc[swr_tls_get()->vkr & 1])
 void gfx_prepare(void) { up(); }
-static unsigned long long g_sub_t0, g_fence_t0;   // SWR_TRACE: start of replay and first command buffer fence
-void gfx_sub_begin(void) { g_sub_t0 = g_swr_trace_on ? swr_trace_ts() : 0; g_fence_t0 = 0; up(); vks_begin(); g_nsync = 0; vkt_in_submission(); vkr_sub_begin(); }
+// SC.sub_t0, SC.fence_t0: SWR_TRACE, the start of the replay and its first command buffer fence
+void gfx_sub_begin(void) { SC.sub_t0 = g_swr_trace_on ? swr_trace_ts() : 0; SC.fence_t0 = 0; up(); vks_begin(); SC.nsync = 0; vkt_in_submission(); vkr_sub_begin(); }
 void gfx_queue_activate(uint64_t serial) { vkr_queue_activate(serial); }
 void gfx_queue_forget(uint64_t serial) { vkr_queue_forget(serial); }
 void gfx_sub_index(const uint64_t *h, int n) { (void)h; (void)n; }
@@ -124,24 +126,46 @@ void gfx_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
 void gfx_sub_fill(uint64_t dst, uint64_t n, uint32_t value) { vkr_fill(dst, n, value); }
 void vk_note_fence_sync(sync_t *s) {
     atomic_fetch_add(&s_fences, 1);
-    if (!g_nsync && g_swr_trace_on) g_fence_t0 = swr_trace_ts();
-    if (g_nsync == g_csync) { g_csync = g_csync ? 2 * g_csync : 32; g_syncs = realloc(g_syncs, (size_t)g_csync * sizeof *g_syncs); }
-    g_syncs[g_nsync++] = s;
+    if (!SC.nsync && g_swr_trace_on) SC.fence_t0 = swr_trace_ts();
+    if (SC.nsync == SC.csync) { SC.csync = SC.csync ? 2 * SC.csync : 32; SC.syncs = realloc(SC.syncs, (size_t)SC.csync * sizeof *SC.syncs); }
+    SC.syncs[SC.nsync++] = s;
 }
 void gfx_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { vks_post_event(val, mode == NVN_EVENT_SIGNAL_MODE_ADD ? 1 : 0, v); }
 void gfx_sub_counter(uint64_t addr, uint32_t type) { vks_post_counter(addr, type); }
+// What a commit publishes once the submission has its value: its fences get it, and the caller's gfx_on_commit is told. A parked submission (vks_commit,
+// NXRT_VK_PARALLEL) gets its value when an earlier one commits, on that thread
+typedef struct { sync_t **syncs; int n; void (*fn)(void *, uint64_t); void *arg; } commit_note;
+static void commit_done(void *p, uint64_t v) {
+    commit_note *c = p;
+    for (int i = 0; i < c->n; i++) nvn_sync_publish(c->syncs[i], 1, v);
+    if (c->fn) c->fn(c->arg, v);
+    free(c->syncs); free(c);
+}
+void gfx_on_commit(gfx_commit_fn fn, void *arg) { SC.fn = fn; SC.arg = arg; }
 uint64_t gfx_sub_commit(void) {
     static uint64_t synced_frame = ~0ull;   // once a frame: until the replay asks for ranges as it uses them (vkm_use)
     vkr_sub_end();
     if (g_sync_all && synced_frame != g_frame) { synced_frame = g_frame; vkm_sync_all(); }
-    uint64_t v = vks_commit();
-    for (int i = 0; i < g_nsync; i++) nvn_sync_publish(g_syncs[i], 1, v);
-    g_nsync = 0;
-    if (g_fence_t0) swr_trace_span("replay after first command buffer fence", g_fence_t0);
-    if (g_sub_t0) swr_trace_span("replay of a submission", g_sub_t0);
+    commit_note *cn = calloc(1, sizeof *cn);
+    if (!cn) nxrt_die("gfx_sub_commit: no memory");
+    if (SC.nsync) { cn->syncs = malloc((size_t)SC.nsync * sizeof *cn->syncs); if (!cn->syncs) nxrt_die("gfx_sub_commit: no memory"); memcpy(cn->syncs, SC.syncs, (size_t)SC.nsync * sizeof *cn->syncs); cn->n = SC.nsync; }
+    cn->fn = SC.fn; cn->arg = SC.arg; SC.fn = NULL; SC.arg = NULL;
+    SC.nsync = 0;
+    vks_on_commit(commit_done, cn);
+    uint64_t v = vks_commit();   // 0: parked (commit_done runs when it commits)
+    if (SC.fence_t0) swr_trace_span("replay after first command buffer fence", SC.fence_t0);
+    if (SC.sub_t0) swr_trace_span("replay of a submission", SC.sub_t0);
     return v;
 }
 uint64_t gfx_last_fence(void) { return atomic_load(&g_vk.tl_assigned); }
+// Parallel translation (NXRT_VK_PARALLEL): worker w translates with replay copy w (vk_replay_select.c), its own recording slot (vk_submit.c) and
+// memory tables (vk_mem.c); the tickets keep the commits in order
+int gfx_parallel(void) { return vkr_parallel_ready(); }
+void gfx_worker(int w) { swr_tls_get()->vkr = (unsigned char)(w & 1); }
+void gfx_order(uint64_t ticket) { vks_order(ticket); }
+void gfx_state_copy(int from, int to, uint64_t serial) { vkr_state_copy(from, to, serial); }
+void gfx_state_walk(int w, uint64_t serial, const uint64_t *h, int n, const void *stop) { vkr_state_walk_on(w, serial, h, n, stop); }
+void gfx_exec_stop(const void *stop) { vkr_exec_stop(stop); }
 int gfx_wait(uint64_t fence, uint64_t timeout_ns) { return vks_wait(fence, timeout_ns); }
 int gfx_wait_acq(uint64_t fence, uint64_t timeout_ns) { return vks_wait(fence, timeout_ns); }
 void gfx_finish(void) { if (g_vk.up) vks_finish(); }

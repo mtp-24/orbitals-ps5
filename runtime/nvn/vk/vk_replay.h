@@ -39,7 +39,13 @@ void vkr_frame(uint64_t frame);              // per present: statistics every 30
 void vkr_gputime_next(void);                  // DM_CTL gputime: the next frame timed on the GPU, in the log
 void vkr_passdump_next(long n);              // DM_CTL passdump: the next n frames as NXRT_VK_PASSDUMP logs them; any thread
 void vkr_rawdump(const uint64_t *ser, int n, long frames);   // gamectl rawdump: these images at the end of each of the next frames
-void vkr_texdump_next(void);                 // DM_CTL texdump: the next frame's images as NXRT_VK_TEXDUMP writes them; any thread
+void vkr_texdump_next(void);
+// NXRT_VK_PARALLEL (vk_replay_select.c): the replay's second copy is up; a queue's state copied between copies; a copy's state advanced over a
+// submission's command lists without translating them (the second worker's starting state)
+int vkr_parallel_ready(void);
+void vkr_state_copy(int from, int to, uint64_t serial);
+void vkr_state_walk_on(int copy, uint64_t serial, const uint64_t *h, int n, const void *stop);
+void vkr_exec_stop(const void *stop);   // the calling copy's next vkr_exec ends at this record of its list (one submission split between the copies)                 // DM_CTL texdump: the next frame's images as NXRT_VK_TEXDUMP writes them; any thread
 
 #ifdef __cplusplus
 }

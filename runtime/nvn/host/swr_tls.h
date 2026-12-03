@@ -16,6 +16,7 @@ typedef struct swr_tls {
     void **guard;         /* nvn_guard.h: the guarded read's resume buffer, or 0 */
     unsigned checks;      /* lookups since the last check of key against tid */
     void *vkm_rc;         /* vk_mem.c: this thread's imported-pool range cache (vkm_use), or 0 */
+    unsigned char vkr;    /* the replay copy this thread translates with (vk_replay_select.c, NXRT_VK_PARALLEL): 0 or 1 */
 } swr_tls;
 
 #ifdef __PS5__

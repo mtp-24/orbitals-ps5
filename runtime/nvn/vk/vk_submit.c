@@ -10,11 +10,11 @@
 #include <string.h>
 
 enum { NSLOT = 32, AGE_FLUSH_NS = 2000000 };
-enum { S_FREE, S_RECORDING, S_PENDING, S_SUBMITTED };
+enum { S_FREE, S_RECORDING, S_PENDING, S_SUBMITTED, S_PARKED };   // S_PARKED: recorded, waiting for an earlier ticket to commit (NXRT_VK_PARALLEL)
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void (*fn)(void *); void *arg; } post_t;
 typedef struct {
     int state;
-    VkCommandPool pool; VkCommandBuffer up, main;
+    VkCommandPool pool, up_pool; VkCommandBuffer up, main;   // up from its own pool: the other worker may record into it (vks_upload_cb) while this slot's records main
     int up_used;
     int deferred; _Atomic int recorded;   // vk_defer.c records its commands; recorded: the recorder has ended its buffers (only then may it go to the queue)
     uint64_t value, t_commit, t_submit;   // t_submit: handed to the queue (SWR_TRACE)
@@ -22,12 +22,20 @@ typedef struct {
     uint64_t take_seq;   // when it was taken for recording (vks_take_seq): vk_retire waits for every slot taken before it to be committed
     int host_writes;     // GPU writes into guest memory itself (imported pools, vk_mem.c): one barrier to the host at the end (vks_host_writes)
     postq_t posts;   // of post_t; room reserved before a dispatch for its landings (vks_post_reserve)
+    uint64_t ticket; void (*on_commit)(void *, uint64_t); void *on_arg;   // a parked slot's ticket, and what its commit tells (vks_on_commit)
 } slot_t;
 
 static slot_t g_slot[NSLOT];
 static int g_order[NSLOT], g_norder;        // committed slots (pending, then submitted), in value order
-static int g_cur = -1;                      // the NVN submission being recorded
-static DWORD g_cur_tid;                     // the thread recording it (M6 phase B: another thread's uploads go to a one-shot of its own, not into this slot)
+// The NVN submission each replay copy is recording (vk_replay_select.c: copy 1 is the second translation worker's, NXRT_VK_PARALLEL), and the thread
+// recording it (M6 phase B: another thread's uploads go to a one-shot of its own, not into this slot). A thread works with its own copy's (swr_tls.vkr)
+static int g_cur[2] = {-1, -1};
+static DWORD g_cur_tid[2];
+static inline int ci(void) { return swr_tls_get()->vkr & 1; }
+// Ordered commits (NXRT_VK_PARALLEL): a worker's submission carries a ticket (vks_order) and commits only when every earlier ticket has, so timeline
+// values keep the submissions' order; it splits (vks_split) only while it is the oldest. Ticket 0: no order asked (one worker)
+static uint64_t g_ticket[2], g_commit_next = 1;
+static void (*g_on_commit[2])(void *, uint64_t); static void *g_on_arg[2];   // vks_on_commit: called with the value once the submission is committed
 static SRWLOCK g_lk = SRWLOCK_INIT;         // slots, order, value assignment
 static CONDITION_VARIABLE g_cv = CONDITION_VARIABLE_INIT;   // a slot freed / a value completed
 static CONDITION_VARIABLE g_submit_cv = CONDITION_VARIABLE_INIT;
@@ -50,11 +58,10 @@ uint64_t guest_ns(void);
 void vkd_open(VkCommandBuffer up, VkCommandBuffer mn); void vkd_end(int slot, VkCommandBuffer up, VkCommandBuffer mn); int vkd_on(void);
 static void slot_init(slot_t *s) {
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, g_vk.qfam};
-    vkCreateCommandPool(g_vk.dev, &pci, NULL, &s->pool);
-    VkCommandBuffer cbs[2];
-    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
-    vkAllocateCommandBuffers(g_vk.dev, &ai, cbs);
-    s->up = cbs[0]; s->main = cbs[1];
+    vkCreateCommandPool(g_vk.dev, &pci, NULL, &s->pool); vkCreateCommandPool(g_vk.dev, &pci, NULL, &s->up_pool);
+    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->up_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+    vkAllocateCommandBuffers(g_vk.dev, &ai, &s->up);
+    ai.commandPool = s->pool; vkAllocateCommandBuffers(g_vk.dev, &ai, &s->main);
 }
 
 // A free slot, reset and begun; waits (flushing first) while every slot is in flight. Caller holds g_lk
@@ -67,7 +74,7 @@ static int slot_take(void) {
             s->host_writes = 0;
             { VTR0();
               static int rel = -1; if (rel < 0) { const char *e = getenv("NXRT_VK_CB_RELEASE"); rel = !e || *e != '0'; }
-              vkResetCommandPool(g_vk.dev, s->pool, rel ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0);
+              vkResetCommandPool(g_vk.dev, s->pool, rel ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0); vkResetCommandPool(g_vk.dev, s->up_pool, rel ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0);
               VTR1("vkResetCommandPool"); }   // kept, 32 pools held a frame's worth each in device memory: over 1 GB past our own count. NXRT_VK_CB_RELEASE=0 keeps them
             VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
             vkBeginCommandBuffer(s->up, &bi); vkBeginCommandBuffer(s->main, &bi);
@@ -234,38 +241,61 @@ void vks_shutdown(void) {
     AcquireSRWLockExclusive(&g_lk); WakeAllConditionVariable(&g_flush_cv); ReleaseSRWLockExclusive(&g_lk);
     if (g_submit_thread) { WaitForSingleObject(g_submit_thread, 5000); CloseHandle(g_submit_thread); g_submit_thread = NULL; }
     WaitForSingleObject(g_thread, 5000); CloseHandle(g_thread); g_thread = NULL;
-    for (int i = 0; i < NSLOT; i++) { if (g_slot[i].pool) vkDestroyCommandPool(g_vk.dev, g_slot[i].pool, NULL); free(g_slot[i].posts.v); memset(&g_slot[i], 0, sizeof g_slot[i]); }
-    g_norder = 0; g_cur = -1;
+    for (int i = 0; i < NSLOT; i++) { if (g_slot[i].pool) vkDestroyCommandPool(g_vk.dev, g_slot[i].pool, NULL); if (g_slot[i].up_pool) vkDestroyCommandPool(g_vk.dev, g_slot[i].up_pool, NULL); free(g_slot[i].posts.v); memset(&g_slot[i], 0, sizeof g_slot[i]); }
+    g_norder = 0; g_cur[0] = g_cur[1] = -1;
 }
 
 void vks_begin(void) {
+    int c = ci();
     AcquireSRWLockExclusive(&g_lk);
-    if (g_cur >= 0) VKRED("submission begun while another is being recorded");
-    else { g_cur = slot_take(); g_cur_tid = GetCurrentThreadId(); if (vkd_on()) { g_slot[g_cur].deferred = 1; vkd_open(g_slot[g_cur].up, g_slot[g_cur].main); } }
+    if (g_cur[c] >= 0) VKRED("submission begun while another is being recorded");
+    else { g_cur[c] = slot_take(); g_cur_tid[c] = GetCurrentThreadId(); if (vkd_on()) { g_slot[g_cur[c]].deferred = 1; vkd_open(g_slot[g_cur[c]].up, g_slot[g_cur[c]].main); } }
     ReleaseSRWLockExclusive(&g_lk);
 }
+void vks_order(uint64_t ticket) { g_ticket[ci()] = ticket; }
+void vks_on_commit(void (*fn)(void *, uint64_t), void *arg) { int c = ci(); g_on_commit[c] = fn; g_on_arg[c] = arg; }
+int vks_may_split(void) { uint64_t t = g_ticket[ci()]; return !t || t == __atomic_load_n(&g_commit_next, __ATOMIC_ACQUIRE); }
 // vk_defer.c's recorder has ended slot's buffers: it may go to the queue. Never waits for g_lk (the recording thread may hold it while waiting for room in
 // the recorder's ring): when the lock is busy, the completion thread's flush of held-back submissions hands it over within a few milliseconds
 void vks_slot_recorded(int slot) {
     atomic_store(&g_slot[slot].recorded, 1);
     if (TryAcquireSRWLockExclusive(&g_lk)) { flush_locked(); WakeAllConditionVariable(&g_cv); ReleaseSRWLockExclusive(&g_lk); }
 }
-static int cur_here(void) { return g_cur >= 0 && GetCurrentThreadId() == g_cur_tid; }
+static int cur_here_c(int c) { return g_cur[c] >= 0 && GetCurrentThreadId() == g_cur_tid[c]; }
+static int cur_here(void) { return cur_here_c(ci()); }
 // The submission being recorded writes guest memory on the GPU (an imported pool): it ends with a barrier to the host (commit_locked).
 // 0 when the caller is not the recording thread: it records a barrier of its own
-int vks_host_writes(void) { if (!cur_here()) return 0; g_slot[g_cur].host_writes = 1; return 1; }
-uint64_t vks_recording_seq_here(void) { return cur_here() ? g_slot[g_cur].take_seq : 0; }
-int vks_recording(void) { return g_cur >= 0; }
-VkCommandBuffer vks_cb(void) { return g_cur >= 0 ? g_slot[g_cur].main : VK_NULL_HANDLE; }
-VkCommandBuffer vks_upload_cb(void) { if (!cur_here()) return VK_NULL_HANDLE; g_slot[g_cur].up_used = 1; return g_slot[g_cur].up; }
-uint64_t vks_recording_value(void) { return g_cur >= 0 ? atomic_load(&g_vk.tl_assigned) + 1 : 0; }
+int vks_host_writes(void) { int c = ci(); if (!cur_here_c(c)) return 0; g_slot[g_cur[c]].host_writes = 1; return 1; }
+uint64_t vks_recording_seq_here(void) { int c = ci(); return cur_here_c(c) ? g_slot[g_cur[c]].take_seq : 0; }
+uint64_t vks_recording_seq_of(int c) { return cur_here_c(c) ? g_slot[g_cur[c]].take_seq : 0; }   // vks_recording_seq_here with the caller's copy known (vk_mem.c)
+int vks_recording(void) { return g_cur[ci()] >= 0; }
+VkCommandBuffer vks_cb(void) { int k = g_cur[ci()]; return k >= 0 ? g_slot[k].main : VK_NULL_HANDLE; }
+// Uploads with two workers (NXRT_VK_PARALLEL). The "already uploaded" stamps of pool pages and textures are shared, the upload command buffers are
+// not: worker 1 stamping a page in its own buffer, which runs after all of worker 0's submission, left worker 0's draws (which then saw the page
+// clean) reading it before its upload. While the submission right before worker 1's (its ticket - 1, the first half of a split or the one worker 1
+// walked over) is still being recorded by worker 0, worker 1's uploads go into that slot's upload buffer, which runs before both. g_up_lk is held
+// from vks_upload_cb to vks_upload_done (recursively per worker: an upload may call another), so the two never record into one buffer at once,
+// and a commit (vks_commit, vks_split) takes it so no buffer is submitted while the other worker records into it. Lock order: a caller's own
+// table lock, then g_up_lk, then g_lk
+static SRWLOCK g_up_lk = SRWLOCK_INIT; static __thread int g_up_depth;   // depth per thread (a thread other than the workers shares copy 0's index)
+static void up_lock(int c) { (void)c; if (!g_up_depth++) AcquireSRWLockExclusive(&g_up_lk); }
+static void up_unlock(int c) { (void)c; if (g_up_depth > 0 && !--g_up_depth) ReleaseSRWLockExclusive(&g_up_lk); }
+VkCommandBuffer vks_upload_cb(void) {
+    int c = ci(); up_lock(c);
+    int u = c;
+    if (c == 1 && g_ticket[1] && g_ticket[0] && g_ticket[0] < g_ticket[1] && g_cur[0] >= 0) u = 0;   // an earlier submission of worker 0's still open: ours run after it
+    else if (!cur_here_c(c)) { up_unlock(c); return VK_NULL_HANDLE; }
+    g_slot[g_cur[u]].up_used = 1; return g_slot[g_cur[u]].up;
+}
+void vks_upload_done(void) { up_unlock(ci()); }
+uint64_t vks_recording_value(void) { return g_cur[ci()] >= 0 ? atomic_load(&g_vk.tl_assigned) + 1 : 0; }
 // Deferred destruction (vk_retire): the slots taken so far, and whether every slot taken up to a number has been committed. Values are assigned at commit,
 // so a slot still recording (the NVN submission, or another thread's one-shot) gets a value above anything assigned now: "assigned + 1" was not enough when
 // another slot committed first (the GPU freeze, docs/PLAN_NEXT.md step 5b). Returns the timeline value they all have once they are all committed, else 0
 uint64_t vks_take_seq(void) { return atomic_load(&g_take_seq); }
 uint64_t vks_oldest_recording(uint64_t *assigned) {
     AcquireSRWLockShared(&g_lk);
-    uint64_t m = UINT64_MAX; for (int i = 0; i < NSLOT; i++) if (g_slot[i].state == S_RECORDING && g_slot[i].take_seq < m) m = g_slot[i].take_seq;
+    uint64_t m = UINT64_MAX; for (int i = 0; i < NSLOT; i++) if ((g_slot[i].state == S_RECORDING || g_slot[i].state == S_PARKED) && g_slot[i].take_seq < m) m = g_slot[i].take_seq;
     *assigned = atomic_load(&g_vk.tl_assigned);   // under the lock: every slot taken before m is committed, with a value up to this
     ReleaseSRWLockShared(&g_lk);
     return m;
@@ -280,8 +310,9 @@ static void post_fatal(const postq_t *q) {
 // reserved: the token of room set aside by vks_post_reserve (0: none; a token of another slot is not this slot's room: it posts as an ordinary
 // effect). Always 1: with no memory the run ends (post_fatal)
 static int post_add_(post_t p, uint64_t reserved) {
-    if (g_cur < 0) { VKRED("completion effect posted outside a submission (kind %d): applied now", p.kind); post_run(&p); return 1; }
-    slot_t *s = &g_slot[g_cur];
+    int k = g_cur[ci()];
+    if (k < 0) { VKRED("completion effect posted outside a submission (kind %d): applied now", p.kind); post_run(&p); return 1; }
+    slot_t *s = &g_slot[k];
     post_t *d = postq_push_must(&s->posts, reserved && reserved == s->take_seq, post_fatal);
     *d = p; atomic_fetch_add(&g_posted, 1); return 1;
 }
@@ -289,8 +320,8 @@ static void post_add(post_t p) { post_add_(p, 0); }
 void vks_post_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post_add((post_t){1, val, mode, v, 0, 0, NULL, NULL}); }
 void vks_post_counter(uint64_t addr, uint32_t type) { post_add((post_t){2, NULL, 0, 0, addr, type, NULL, NULL}); }
 void vks_post_fn(void (*fn)(void *), void *arg) { post_add((post_t){3, NULL, 0, 0, 0, 0, fn, arg}); }
-uint64_t vks_post_reserve(void) { return g_cur >= 0 && postq_reserve(&g_slot[g_cur].posts) ? g_slot[g_cur].take_seq : 0; }
-void vks_post_unreserve(uint64_t token) { if (token && g_cur >= 0 && g_slot[g_cur].take_seq == token) postq_unreserve(&g_slot[g_cur].posts); }
+uint64_t vks_post_reserve(void) { int k = g_cur[ci()]; return k >= 0 && postq_reserve(&g_slot[k].posts) ? g_slot[k].take_seq : 0; }
+void vks_post_unreserve(uint64_t token) { int k = g_cur[ci()]; if (token && k >= 0 && g_slot[k].take_seq == token) postq_unreserve(&g_slot[k].posts); }
 int vks_post_fn_reserved(uint64_t token, void (*fn)(void *), void *arg) { return post_add_((post_t){3, NULL, 0, 0, 0, 0, fn, arg}, token); }
 
 // Commits slot i: ends its command buffers (a barrier ends the uploads), assigns the next timeline value, queues it in order. Caller holds g_lk
@@ -313,19 +344,50 @@ static uint64_t commit_locked(int i) {
 // Hands what is recorded so far to the GPU and goes on in a new slot: the GPU starts on a submission while the rest of it is being recorded, instead of after. No pass may be open
 void vks_split(void) {
     extern int g_vkm_same_epoch;
+    int c = ci();
+    up_lock(c);   // (no upload of the other worker going into this slot meanwhile)
     AcquireSRWLockExclusive(&g_lk);
-    if (g_cur >= 0) { g_vkm_same_epoch = 1; commit_locked(g_cur); g_vkm_same_epoch = 0; flush_locked(); g_cur = slot_take(); g_cur_tid = GetCurrentThreadId();
-        if (vkd_on()) { g_slot[g_cur].deferred = 1; vkd_open(g_slot[g_cur].up, g_slot[g_cur].main); } }
+    if (g_cur[c] >= 0 && (!g_ticket[c] || g_ticket[c] == g_commit_next)) {   // a worker not yet the oldest keeps recording into its slot (vks_may_split)
+        g_vkm_same_epoch = 1; commit_locked(g_cur[c]); g_vkm_same_epoch = 0; flush_locked(); g_cur[c] = slot_take(); g_cur_tid[c] = GetCurrentThreadId();
+        if (vkd_on()) { g_slot[g_cur[c]].deferred = 1; vkd_open(g_slot[g_cur[c]].up, g_slot[g_cur[c]].main); } }
     ReleaseSRWLockExclusive(&g_lk);
+    up_unlock(c);
 }
+// Commits the calling worker's submission and returns its value. With a ticket (vks_order) that is not the next to commit, the submission is parked
+// instead (0 returned): its worker may begin its next one, and whoever commits the ticket before it commits the parked ones that follow, in order.
+// The function vks_on_commit gave is called with the value once the submission is committed, by whichever thread commits it, without g_lk held
 uint64_t vks_commit(void) {
+    int c = ci();
+    struct { void (*fn)(void *, uint64_t); void *arg; uint64_t v; } run[NSLOT + 1]; int nrun = 0;
+    up_lock(c);   // (vks_upload_cb: the other worker may be recording into this slot's upload buffer)
     AcquireSRWLockExclusive(&g_lk);
-    if (g_cur < 0) { ReleaseSRWLockExclusive(&g_lk); VKRED("commit without a submission"); return atomic_load(&g_vk.tl_assigned); }
-    if (!g_slot[g_cur].up_used) atomic_fetch_add(&g_empty, 1);
-    uint64_t v = commit_locked(g_cur); g_cur = -1;
+    void (*fn)(void *, uint64_t) = g_on_commit[c]; void *arg = g_on_arg[c]; g_on_commit[c] = NULL; g_on_arg[c] = NULL;
+    if (g_cur[c] < 0) { ReleaseSRWLockExclusive(&g_lk); up_unlock(c); VKRED("commit without a submission"); uint64_t v = atomic_load(&g_vk.tl_assigned); if (fn) fn(arg, v); return v; }
+    uint64_t t = g_ticket[c]; g_ticket[c] = 0;
+    if (t && t != g_commit_next) {   // an earlier ticket has not committed yet
+        slot_t *s = &g_slot[g_cur[c]]; s->state = S_PARKED; s->ticket = t; s->on_commit = fn; s->on_arg = arg; g_cur[c] = -1;
+        ReleaseSRWLockExclusive(&g_lk); up_unlock(c); return 0;
+    }
+    if (!g_slot[g_cur[c]].up_used) atomic_fetch_add(&g_empty, 1);
+    uint64_t v = commit_locked(g_cur[c]); g_cur[c] = -1;
+    if (fn) { run[nrun].fn = fn; run[nrun].arg = arg; run[nrun].v = v; nrun++; }
+    if (t) {
+        __atomic_store_n(&g_commit_next, t + 1, __ATOMIC_RELEASE);
+        for (int more = 1; more; ) {   // the parked submissions whose turn it now is
+            more = 0;
+            for (int i = 0; i < NSLOT; i++) if (g_slot[i].state == S_PARKED && g_slot[i].ticket == g_commit_next) {
+                slot_t *s = &g_slot[i]; uint64_t pv = commit_locked(i);
+                if (s->on_commit && nrun < NSLOT + 1) { run[nrun].fn = s->on_commit; run[nrun].arg = s->on_arg; run[nrun].v = pv; nrun++; }
+                s->on_commit = NULL; s->on_arg = NULL; s->ticket = 0;
+                __atomic_store_n(&g_commit_next, g_commit_next + 1, __ATOMIC_RELEASE); more = 1; break; }
+        }
+        WakeAllConditionVariable(&g_cv);
+    }
     int pend = 0; for (int k = 0; k < g_norder; k++) pend += g_slot[g_order[k]].state == S_PENDING;
     if (pend >= g_batch) flush_locked();
     ReleaseSRWLockExclusive(&g_lk);
+    up_unlock(c);
+    for (int i = 0; i < nrun; i++) run[i].fn(run[i].arg, run[i].v);
     return v;
 }
 
@@ -349,7 +411,7 @@ void vks_wait_report(void) {
     for (int k = 0; k < g_norder; k++) { slot_t *s = &g_slot[g_order[k]];
         if (s->state == S_PENDING) { pend++; if (s->deferred && !atomic_load(&s->recorded)) deferred_open++; } else sub++;
         if (!oldest) { oldest = s->t_commit; value = s->value; } }
-    int cur = g_cur; DWORD cur_tid = g_cur_tid; uint64_t beat = atomic_load(&g_comp_beat);
+    int cur = g_cur[0]; DWORD cur_tid = g_cur_tid[0]; uint64_t beat = atomic_load(&g_comp_beat);
     ReleaseSRWLockExclusive(&g_lk);
     if (oldest && now_ns() - oldest > 2000000000ull)
         VKLOG("submissions: the oldest (value %llu) committed %.1f s ago; %d pending (%d still being recorded), %d submitted; done %llu, submitted %llu, assigned %llu, GPU timeline %llu; recording slot %d (thread %lu); completion thread last looped %.0f ms ago",
@@ -371,7 +433,7 @@ int vks_wait(uint64_t fence, uint64_t timeout_ns) {
         { static uint64_t said; if (el > 8000000000ull && now_ns() - said > 8000000000ull) { said = now_ns(); uint64_t gv = vk_tl_value();
             if (atomic_load(&g_vk.lost)) break;
             int pend = 0, st[8] = {0}; for (int k = 0; k < g_norder; k++) { pend += g_slot[g_order[k]].state == S_PENDING; if (k < 8) st[k] = g_slot[g_order[k]].state; }
-            VKRED("a wait for fence %llu has lasted %.0f s: done %llu, submitted %llu, assigned %llu, the GPU's timeline %llu, recording slot %d, %d orders, %d pending, states %d %d %d %d", (unsigned long long)fence, el / 1e9, (unsigned long long)atomic_load(&g_vk.tl_done), (unsigned long long)atomic_load(&g_vk.tl_submitted), (unsigned long long)atomic_load(&g_vk.tl_assigned), (unsigned long long)gv, g_cur, g_norder, pend, st[0], st[1], st[2], st[3]);
+            VKRED("a wait for fence %llu has lasted %.0f s: done %llu, submitted %llu, assigned %llu, the GPU's timeline %llu, recording slot %d, %d orders, %d pending, states %d %d %d %d", (unsigned long long)fence, el / 1e9, (unsigned long long)atomic_load(&g_vk.tl_done), (unsigned long long)atomic_load(&g_vk.tl_submitted), (unsigned long long)atomic_load(&g_vk.tl_assigned), (unsigned long long)gv, g_cur[0], g_norder, pend, st[0], st[1], st[2], st[3]);
             if (el > 15000000000ull) { static int snapshot; if (!snapshot) { snapshot = 1; vk_report_checkpoints(); } } } }
         DWORD ms = timeout_ns == UINT64_MAX ? 100 : (DWORD)((timeout_ns - el) / 1000000 + 1);
         SleepConditionVariableSRW(&g_cv, &g_lk, ms < 100 ? ms : 100, 0);
@@ -388,7 +450,7 @@ void vks_stats(uint64_t *subs, uint64_t *qsubs, uint64_t *empty, uint64_t *poste
 
 // ---------- One-shot command buffers (bring-up, readbacks, tests) on a slot of their own, ordered with everything else ----------
 static __thread int t_once = -1;
-int vks_owner(void) { return t_once >= 0 ? t_once : cur_here() ? g_cur : -1; }   // the slot this thread records into (-1 = none): staging allocations belong to it
+int vks_owner(void) { int c = ci(); return t_once >= 0 ? t_once : cur_here_c(c) ? g_cur[c] : -1; }   // the slot this thread records into (-1 = none): staging allocations belong to it
 VkCommandBuffer vk_once_begin(void) {
     AcquireSRWLockExclusive(&g_lk); t_once = slot_take(); ReleaseSRWLockExclusive(&g_lk);
     return g_slot[t_once].main;
