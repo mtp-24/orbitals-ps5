@@ -98,12 +98,23 @@ static void shape(const nvn_texdesc *d, VkImageType *type, VkImageViewType *vt, 
     }
 }
 
-// NXRT_VK_RT_DCC=1 (test, off by default): colour render targets declare the formats they are viewed as (their own and its sRGB / UNORM twin,
+// NXRT_VK_RT_DCC (on; 0: no lists, as before): colour render targets declare the formats they are viewed as (their own and its sRGB / UNORM twin,
 // VkImageFormatListCreateInfo). A mutable-format image with no list has no DCC on RADV before GFX11 (radv_are_formats_dcc_compatible), and with no DCC
 // a target resting in GENERAL gets no fast clear either: every colour target of the frame was read and written uncompressed. A view in a format
 // outside the list is invalid usage (VUID-VkImageViewCreateInfo-pNext-01585) and reads DCC-compressed data wrongly: each such pair is logged [RED]
-// (rt_dcc_view); any [RED] in a run means the switch stays off until those views are handled
-static int rt_dcc_on(void) { static int v = -1; if (v < 0) v = vkc_int("rt_dcc", 0); return v; }
+// (rt_dcc_view): a [RED] names a view the lists must take in (rt_views)
+static int rt_dcc_on(void) { static int v = -1; if (v < 0) v = vkc_int("rt_dcc", 1); return v; }
+// The formats a colour target of format f may be viewed as: f, its sRGB / UNORM twin, and the 32-bit one-channel family (the game reads an R32_UINT
+// target as R32_SFLOAT, the same bits: co-op, 1800p run). A list that mixes float and integer formats gets no DCC from RADV (radv_formats.c), which
+// is right for those few small targets; every other target keeps its compression
+static int rt_views(VkFormat f, VkFormat out[3]) {
+    switch (f) {
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32_SFLOAT:
+        out[0] = f; out[1] = f == VK_FORMAT_R32_UINT ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R32_UINT; out[2] = f == VK_FORMAT_R32_SINT ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R32_SINT; return 3;
+    default: break;
+    }
+    out[0] = f; return 1;
+}
 static VkFormat srgb_twin(VkFormat f) {
     switch (f) {
     case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB; case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
@@ -114,7 +125,7 @@ static VkFormat srgb_twin(VkFormat f) {
 }
 static _Atomic uint64_t s_rt_dcc_images, s_rt_dcc_bad_views;
 static void rt_dcc_view(const vkt_image *im, VkFormat f) {
-    if (!im->fmt_list[0] || f == im->fmt_list[0] || f == im->fmt_list[1]) return;
+    if (!im->fmt_list[0] || f == im->fmt_list[0] || f == im->fmt_list[1] || f == im->fmt_list[2]) return;
     atomic_fetch_add(&s_rt_dcc_bad_views, 1);
     static struct { VkFormat a, b; } seen[32]; static int n; static SRWLOCK lk = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&lk); int fresh = 1; for (int i = 0; i < n && fresh; i++) fresh = !(seen[i].a == im->fmt_list[0] && seen[i].b == f);
@@ -287,7 +298,9 @@ static vkt_image *image_create_(const tex_t *t, int cls, int no_bc1) {
                             VK_IMAGE_TILING_OPTIMAL, u, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
     VkImageFormatListCreateInfo fl = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, 1, im->fmt_list};
     if (rt_dcc_on() && !depth && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && (cf & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {   // above
-        im->fmt_list[0] = fi->vk; im->fmt_list[1] = srgb_twin(fi->vk); fl.viewFormatCount = im->fmt_list[1] ? 2 : 1;
+        int nv = rt_views(fi->vk, im->fmt_list);
+        if (nv == 1 && (im->fmt_list[1] = srgb_twin(fi->vk))) nv = 2;
+        fl.viewFormatCount = (uint32_t)nv;
         ci.pNext = &fl; atomic_fetch_add(&s_rt_dcc_images, 1);
     }
     vkt_sparse *sp = sparse_want(t, fi, type, u, cf, im->levels, im->layers);
