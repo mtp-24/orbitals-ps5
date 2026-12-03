@@ -546,7 +546,7 @@ static unsigned __stdcall present_main(void *arg) {
 
 int vkp_init(int mode) {
     t0_ns = now_ns();
-    InitializeSRWLock(&g_p.lk); InitializeConditionVariable(&g_p.cv);
+    InitializeSRWLock(&g_p.lk); InitializeConditionVariable(&g_p.cv); InitializeSRWLock(&g_p.lat_sc_lk);   // make_swapchain below takes lat_sc_lk
     g_p.want_mode = mode;
     if (vkw_create_surface(g_vk.inst, &g_p.surf)) return -1;
     VkBool32 ok = VK_FALSE; vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.pd, g_vk.qfam, g_p.surf, &ok);
@@ -605,18 +605,19 @@ int vkp_init(int mode) {
     g_p.cap_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     atomic_store(&g_p.stop, 0);
     g_p.thread = (HANDLE)_beginthreadex(NULL, 0, present_main, NULL, 0, NULL);
-    {   // the picture delay (lat_main)
+#if defined(__PS5__)   // the picture delay (lat_main): only the PS5's audio output waits for its pictures (audio.c av_delay)
+    {
         VkSemaphoreTypeCreateInfo tci = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0};
         VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &tci, 0};
         g_p.lat_pw = g_vk.has.present_id && g_vk.has.present_wait && vkWaitForPresentKHR && vkc_int("present_wait_av", 1);
-        InitializeSRWLock(&g_p.lat_sc_lk);
-#if defined(__PS5__)   // only the PS5's audio output waits for its pictures (audio.c av_delay)
         if (g_p.thread && vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_p.lat_tl) == VK_SUCCESS) {
             g_p.lat_thread = (HANDLE)_beginthreadex(NULL, 0, lat_main, NULL, 0, NULL);
             if (!g_p.lat_thread) { vkDestroySemaphore(g_vk.dev, g_p.lat_tl, NULL); g_p.lat_tl = VK_NULL_HANDLE; }
         }
-#endif
     }
+#else
+    (void)lat_main;
+#endif
     atomic_store(&g_vk.presenting, g_p.thread != NULL);
     return g_p.thread ? 0 : -1;
 }

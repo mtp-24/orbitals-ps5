@@ -189,15 +189,22 @@ void swr_audio_set_video_delay_ns(u64 ns){
     i64 g=(i64)f+(i64)extra*48; f= g<0? 0 : (u64)g; }
   if(f>AV_MAX-SWR_AUDIO_FRAMES*2) f=AV_MAX-SWR_AUDIO_FRAMES*2;
   __atomic_store_n(&g_av_target,(unsigned)f,__ATOMIC_RELAXED); }
-static void av_delay(float* pcm,unsigned frames,unsigned nc,unsigned queued){
+/* pulled: the mixer stream played this quantum (it waits the whole picture delay); otherwise what plays comes through the output queue, which has
+   waited `queued` frames already (smoothed: it moves by a quantum from one block to the next). The target is low-passed (the picture delay moves by
+   whole refreshes, and the median of 31 pictures can flip between two of them) and nothing is corrected within 2 ms of it, so the speed only
+   changes for a real shift, never as a wobble */
+static void av_delay(float* pcm,unsigned frames,unsigned nc,unsigned queued,int pulled){
 #if defined(__PS5__)
-  static float ring[AV_MAX*SWR_AQ_MAX_CHANNELS]; static u64 w; static double r; static int on;
-  unsigned target=__atomic_load_n(&g_av_target,__ATOMIC_RELAXED);
-  if(on) target= target>queued? target-queued : 0;
-  if(!on){ if(!target) return; on=1; w=0; r=-(double)target; LOG("audio: the sound waits %.1f ms for its pictures\n",target/48.0); }
+  static float ring[AV_MAX*SWR_AQ_MAX_CHANNELS]; static u64 w; static double r, tq, ts; static int on;
+  unsigned raw=__atomic_load_n(&g_av_target,__ATOMIC_RELAXED);
+  tq+= ((double)queued-tq)*.05;
+  double want= pulled? (double)raw : ((double)raw>tq? (double)raw-tq : 0);
+  if(!on){ if(!raw) return; on=1; w=0; ts=want; r=-ts; LOG("audio: the sound waits %.1f ms for its pictures\n",ts/48.0); }
+  ts+= (want-ts)*.02;   /* about 1 s at a block every 5 ms */
   for(unsigned i=0;i<frames;i++){
     memcpy(ring+(size_t)(w%AV_MAX)*nc,pcm+(size_t)i*nc,nc*sizeof(float)); w++;
-    double err=((double)w-r)-(double)target, rate=1+err*1e-5; if(rate>1.005) rate=1.005; if(rate<.995) rate=.995;
+    double err=((double)w-r)-ts; if(err>-96 && err<96) err=0;   /* 2 ms */
+    double rate=1+err*1e-5; if(rate>1.005) rate=1.005; if(rate<.995) rate=.995;
     float* o=pcm+(size_t)i*nc;
     if(r<0){ for(unsigned c=0;c<nc;c++) o[c]=0; }
     else{ if(r>(double)(w-1)) r=(double)(w-1); u64 k=(u64)r; double fr=r-(double)k; u64 k2= k+1<w? k+1 : k;
@@ -206,7 +213,7 @@ static void av_delay(float* pcm,unsigned frames,unsigned nc,unsigned queued){
     r+=rate;
   }
 #else
-  (void)pcm; (void)frames; (void)nc;
+  (void)pcm; (void)frames; (void)nc; (void)queued; (void)pulled;
 #endif
 }
 /* a source the output worker takes from when the device takes a quantum (swr_audio_set_pull), added over the queue */
@@ -228,10 +235,11 @@ static void audio_output_worker(void* unused){
     float pcm[SWR_AUDIO_FRAMES*SWR_AQ_MAX_CHANNELS];
     pm_lock(&queue_lock); swr_aq_render(&output_queue,pcm,SWR_AUDIO_FRAMES,g_opt_audio_slowdown);
     unsigned queued=output_queue.count; double rate=output_queue.rate; pm_unlock(&queue_lock);
+    int pulled=0;
     { int (*pull)(float*,unsigned,unsigned)=__atomic_load_n(&g_pull,__ATOMIC_ACQUIRE);
       if(pull){ float mix[SWR_AUDIO_FRAMES*SWR_AQ_MAX_CHANNELS]; memset(mix,0,sizeof mix);
-        if(pull(mix,SWR_AUDIO_FRAMES,out_channels)) for(unsigned i=0;i<SWR_AUDIO_FRAMES*out_channels;i++) pcm[i]+=mix[i]; } }
-    av_delay(pcm,SWR_AUDIO_FRAMES,out_channels,queued);
+        if((pulled=pull(mix,SWR_AUDIO_FRAMES,out_channels))) for(unsigned i=0;i<SWR_AUDIO_FRAMES*out_channels;i++) pcm[i]+=mix[i]; } }
+    av_delay(pcm,SWR_AUDIO_FRAMES,out_channels,queued,pulled);
     host_write(pcm,SWR_AUDIO_FRAMES);
     /* diagnostics: what the device gets (SWR_AUDIO_DUMP=file, raw float32 48 kHz of out_channels channels) and the
        queue depth */
