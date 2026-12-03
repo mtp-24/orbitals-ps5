@@ -4,6 +4,7 @@
 #include "vk_submit.h"
 #include "vk_present.h"
 #include <math.h>
+#include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,6 +118,17 @@ static void shot_path(char *out, size_t n, uint64_t frame, const char *suffix) {
 }
 static int origin_ll(void) { extern int vk_origin_lower_left(void); return vk_origin_lower_left(); }
 
+// The PNG of a present is encoded and written on a thread of its own: at a 4K output that took ~2 s on the translation thread, so every screenshot a
+// scripted run asked for froze the game (and a movie's pictures against its sound). Written to <path>.tmp and renamed, so a reader never sees half a file
+typedef struct { uint8_t *px; int w, h; uint64_t frame, t0, cap_ns; char path[1100]; } shot_job;
+static unsigned __stdcall shot_write_main(void *arg) {
+    shot_job *j = arg; char tmp[1200]; snprintf(tmp, sizeof tmp, "%s.tmp", j->path);
+    int rc = vks_png_write(tmp, j->px, j->w, j->h);
+    if (!rc) { remove(j->path); if (rename(tmp, j->path)) rc = -1; }
+    VKLOG("screenshot: present %llu (%dx%d) %s %s (the game waited %.1f ms; written in %.1f ms)", (unsigned long long)j->frame, j->w, j->h,
+          rc ? "could not be written to" : "written to", j->path, j->cap_ns / 1e6, (now_ns() - j->t0) / 1e6);
+    free(j->px); free(j); return 0;
+}
 char *vks_shot_present(const tex_t *t, uint64_t frame, const int crop[4]) {
     int want = 0; char path[1100] = "";
     for (int i = 0; i < g_nat; i++) want |= g_at[i] == frame;
@@ -141,10 +153,17 @@ char *vks_shot_present(const tex_t *t, uint64_t frame, const int crop[4]) {
     uint64_t t0 = now_ns();
     if (vks_shot_capture(t, crop, origin_ll(), &px, &w, &h)) { VKLOG("screenshot of present %llu: nothing to read back", (unsigned long long)frame); return NULL; }
     for (size_t i = 0; i < (size_t)w * h; i++) px[4 * i + 3] = 255;   // opaque, as the window shows it: the game leaves alpha 0 under some HUD panels
-    int rc = vks_png_write(path, px, w, h);
-    free(px);
     g_count++;
-    VKLOG("screenshot: present %llu (%dx%d) %s %s (%.1f ms)", (unsigned long long)frame, w, h, rc ? "could not be written to" : "written to", path, (now_ns() - t0) / 1e6);
+    shot_job *j = malloc(sizeof *j);
+    HANDLE th = NULL;
+    if (j) { j->px = px; j->w = w; j->h = h; j->frame = frame; j->t0 = t0; j->cap_ns = now_ns() - t0; snprintf(j->path, sizeof j->path, "%s", path);
+             th = (HANDLE)_beginthreadex(NULL, 0, shot_write_main, j, 0, NULL); }
+    if (th) CloseHandle(th);
+    else {   // no thread: written here, as before
+        int rc = vks_png_write(path, px, w, h);
+        VKLOG("screenshot: present %llu (%dx%d) %s %s (%.1f ms)", (unsigned long long)frame, w, h, rc ? "could not be written to" : "written to", path, (now_ns() - t0) / 1e6);
+        free(px); free(j);
+    }
     if (!g_window) return NULL;
     char wpth[1200];
     int len = (int)strlen(path);
