@@ -839,6 +839,13 @@ static u64 gsym_find(const char* name){
   gsym_load(); for(int i=0;i<g_ngsyms;i++) if(!strcmp((const char*)GP(g_gstr[g_gsyms[i].mod]+g_gsyms[i].name_off),name)) return g_gsyms[i].addr;
   return 0; }
 
+/* the SDK's memcpy / memmove / memset as the host's (NXRT_HOST_MEM=0: the lifted ones). The game's memcpy (ARM's optimized
+   routines) was its hottest function in co-op gameplay (1.9 % of the game threads' samples). Callers reach them through the
+   import stubs, so through the dispatch table; x0 is returned unchanged, as the guest's do. memmove for memcpy too: the
+   guest's handles overlap, and the host's memmove costs the same */
+static void hle_memmove(CPU* RESTRICT c, u64 e){ (void)e; u64 n=c->x[2]; if(n) memmove(c->mem+c->x[0],c->mem+c->x[1],n); c->pc=c->x[30]; }
+static void hle_memset(CPU* RESTRICT c, u64 e){ (void)e; u64 n=c->x[2]; if(n) memset(c->mem+c->x[0],(int)(u8)c->x[1],n); c->pc=c->x[30]; }
+
 void hle_install(void){
   if(getenv("SWR_NO_HLE")) return;
   extern GuestFn* g_disp; extern u64 g_code_lo, g_code_hi;
@@ -862,6 +869,11 @@ void hle_install(void){
       continue; }
     if((!strcmp(nm,"NvRmGpuLibOpen") || !strcmp(nm,"NvRmGpuDeviceOpen") || !strcmp(nm,"NvRmGpuDeviceChooseKind") || !strcmp(nm,"NvRmGpuLibListDevices") || !strcmp(nm,"NvRmGpuDeviceGetInfo") || !strcmp(nm,"NvRmGpuAddressSpaceCreate") || !strcmp(nm,"NvRmGpuAddressSpaceAllocationCreate") || !strcmp(nm,"NvRmGpuDeviceAllocateMemory") || (nvrm_trace_on() && (!strncmp(nm,"NvOsDrv",7) || !strncmp(nm,"NvRmGpu",7) || !strncmp(nm,"NvRmMem",7) || !strncmp(nm,"_ZN2nn2gs8external",18) || !strncmp(nm,"_ZN2nn3gpu3sdk",14) || !strncmp(nm,"_ZN2nn3wsi",10) || !strcmp(nm,"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci") || !strcmp(nm,"_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc") || !strcmp(nm,"_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci")))) && a>=g_code_lo && a<g_code_hi && !(a&3) && g_nnt<NT_MAX){
       GuestFn* d=&g_disp[(a-g_code_lo)/4]; if(*d && *d!=hle_nvrm_trace){ g_nt[g_nnt].a=a; g_nt[g_nnt].f=*d; g_nt[g_nnt].nm=nm; g_nnt++; *d=hle_nvrm_trace; }
+      continue; }
+    if(!strcmp(nm,"memcpy") || !strcmp(nm,"memmove") || !strcmp(nm,"memset")){
+      static int host_mem=-1; if(host_mem<0){ const char* hm=getenv("NXRT_HOST_MEM"); host_mem= hm? atoi(hm)>0 : 1; }
+      if(host_mem && a>=g_code_lo && a<g_code_hi && !(a&3) && g_disp[(a-g_code_lo)/4]){
+        g_disp[(a-g_code_lo)/4]= nm[3]=='s'? hle_memset : hle_memmove; LOG("hle: %s at %llx runs the host's\n",nm,(unsigned long long)a); }
       continue; }
     if(strncmp(nm,"_ZN2nn3hid",10) || !strstr(nm,"ShowController")) continue;
     if(a<g_code_lo || a>=g_code_hi || (a&3)) continue;

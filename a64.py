@@ -778,8 +778,8 @@ def _(g):
     sz = ft
     a, b = fsrc(g, 'rn', sz), fsrc(g, 'rm', sz)
     T = 64 if sz else 32
-    e = {0: '%s*%s', 1: '%s/%s', 2: '%s+%s', 3: '%s-%s', 4: 'fp_max%d(%%s,%%s)' % T, 5: 'fp_min%d(%%s,%%s)' % T,
-         6: 'fp_maxnm%d(%%s,%%s)' % T, 7: 'fp_minnm%d(%%s,%%s)' % T, 8: 'FNEG%d(%%s*%%s)' % T}[op] % (a, b)
+    e = {0: '%s*%s', 1: '%s/%s', 2: '%s+%s', 3: '%s-%s', 4: 'fpi_max%d(%%s,%%s)' % T, 5: 'fpi_min%d(%%s,%%s)' % T,
+         6: 'fpi_maxnm%d(%%s,%%s)' % T, 7: 'fpi_minnm%d(%%s,%%s)' % T, 8: 'FNEG%d(%%s*%%s)' % T}[op] % (a, b)
     return fset(g, 'rd', sz, e)
 
 
@@ -1317,7 +1317,7 @@ def fast_simd_scalar_fp(w):
     if (w & 0xDF200400) == 0x5E200400:   # scalar three same: FABD, FMULX, FRECPS, FRSQRTS (simd_3same's scalar sels 8-11)
         sel = {(1, 1, 0x1A): 8, (0, 0, 0x1B): 9, (0, 0, 0x1F): 10, (0, 1, 0x1F): 11}.get((U, hi, (w >> 11) & 31))
         if sel is None: return None
-        return '{ V128 a=c->v[%d], b=c->v[%d], r; %sr.%s[0]=swr_fop2_%s(%d,a.%s[0],b.%s[0]); c->v[%d]=r; }' % (rn, rm, z, T, W, sel, T, T, rd)
+        return '{ V128 a=c->v[%d], b=c->v[%d], r; %sr.%s[0]=swr_fop2i_%s(%d,a.%s[0],b.%s[0]); c->v[%d]=r; }' % (rn, rm, z, T, W, sel, T, T, rd)
     if (w & 0xDF3E0C00) == 0x5E200800:   # scalar two-register misc: FCVT{N,M,A,P,Z}{S,U}, SCVTF, UCVTF, FRECPE / FRSQRTE (double)
         op = (w >> 12) & 31; k = (U << 6) | (hi << 5) | op
         if k in (0x1A, 0x3A, 0x1B, 0x3B, 0x1C, 0x5A, 0x7A, 0x5B, 0x7B, 0x5C):
@@ -1481,7 +1481,7 @@ def fast_simd(g):
                 if sel is None: return None
                 W = '64' if sz else '32'
                 s = '{ V128 a=c->v[%d], b=c->v[%d], r; ' % (rn, rm)
-                for i in range(lanes): s += 'r.%s[%d]=swr_fop2_%s(%d,a.%s[%d],b.%s[%d]); ' % (T, i, W, sel, T, i, T, i)
+                for i in range(lanes): s += 'r.%s[%d]=swr_fop2i_%s(%d,a.%s[%d],b.%s[%d]); ' % (T, i, W, sel, T, i, T, i)
                 if not Q: s += 'r.d[1]=0; '
                 return s + 'c->v[%d]=r; }' % rd
             s = '{ V128 a=c->v[%d], b=c->v[%d], r; ' % (rn, rm)

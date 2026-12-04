@@ -348,6 +348,43 @@ f32 fp_sqrt32(f32 x); f64 fp_sqrt64(f64 x);
 f32 fp_fma32(f32 a, f32 b, f32 c); f64 fp_fma64(f64 a, f64 b, f64 c);
 f32 fp_nan32(f32 r, f32 a, f32 b); f64 fp_nan64(f64 r, f64 a, f64 b);
 f32 fp_abd32(f32 a,f32 b);
+/* min / max and the reciprocal steps inline when both operands are plain (normal or zero: no NaN, infinity or denormal), so no
+   ARM NaN rule, FZ flush or 0 * inf case applies; anything else goes to the out-of-line function, which gives the same result for
+   plain operands (tests/a64/simd_inline_diff.py, tests/test_fp_inline.c). fop2_ was the runtime's hottest function in gameplay */
+/* the bits through an empty asm: otherwise clang turns "the magnitude is 0" into a float compare with 0, which under DAZ is true
+   for a denormal too (tests/test_fp_inline.c fz caught it). Plain: magnitude 0, or at least the smallest normal and finite */
+static inline int fp_plain32_(f32 x){ u32 b; memcpy(&b,&x,4); __asm__("" : "+r"(b)); u32 m=b&0x7FFFFFFFu; return m-1u>=0x007FFFFFu && m<0x7F800000u; }
+static inline int fp_plain64_(f64 x){ u64 b; memcpy(&b,&x,8); __asm__("" : "+r"(b)); u64 m=b&0x7FFFFFFFFFFFFFFFull; return m-1u>=0x000FFFFFFFFFFFFFull && m<0x7FF0000000000000ull; }
+/* equal operands: the bits ANDed (max: +0 over -0) or ORed (min: -0 over +0); equal non-zero values have equal bits */
+#define FPI_MINMAX_(N,U,a,b,gt,join) ({ f##N a_=(a), b_=(b); f##N r_; if(a_ gt b_) r_=a_; else if(b_ gt a_) r_=b_; \
+  else { U x_,y_; memcpy(&x_,&a_,sizeof x_); memcpy(&y_,&b_,sizeof y_); x_=x_ join y_; memcpy(&r_,&x_,sizeof r_); } r_; })
+static inline f32 fpi_max32(f32 a,f32 b){ return fp_plain32_(a)&&fp_plain32_(b)? FPI_MINMAX_(32,u32,a,b,>,&) : fp_max32(a,b); }
+static inline f32 fpi_min32(f32 a,f32 b){ return fp_plain32_(a)&&fp_plain32_(b)? FPI_MINMAX_(32,u32,a,b,<,|) : fp_min32(a,b); }
+static inline f32 fpi_maxnm32(f32 a,f32 b){ return fp_plain32_(a)&&fp_plain32_(b)? FPI_MINMAX_(32,u32,a,b,>,&) : fp_maxnm32(a,b); }
+static inline f32 fpi_minnm32(f32 a,f32 b){ return fp_plain32_(a)&&fp_plain32_(b)? FPI_MINMAX_(32,u32,a,b,<,|) : fp_minnm32(a,b); }
+static inline f64 fpi_max64(f64 a,f64 b){ return fp_plain64_(a)&&fp_plain64_(b)? FPI_MINMAX_(64,u64,a,b,>,&) : fp_max64(a,b); }
+static inline f64 fpi_min64(f64 a,f64 b){ return fp_plain64_(a)&&fp_plain64_(b)? FPI_MINMAX_(64,u64,a,b,<,|) : fp_min64(a,b); }
+static inline f64 fpi_maxnm64(f64 a,f64 b){ return fp_plain64_(a)&&fp_plain64_(b)? FPI_MINMAX_(64,u64,a,b,>,&) : fp_maxnm64(a,b); }
+static inline f64 fpi_minnm64(f64 a,f64 b){ return fp_plain64_(a)&&fp_plain64_(b)? FPI_MINMAX_(64,u64,a,b,<,|) : fp_minnm64(a,b); }
+/* swr_fop2_*: sel 4-7 max / min / maxnm / minnm, 8 FABD, 10 FRECPS, 11 FRSQRTS inline as cpu_helpers.c computes them */
+static inline f32 swr_fop2i_32(int sel, f32 a, f32 b){
+  if(fp_plain32_(a) && fp_plain32_(b)) switch(sel){
+    case 4: case 6: return FPI_MINMAX_(32,u32,a,b,>,&);
+    case 5: case 7: return FPI_MINMAX_(32,u32,a,b,<,|);
+    case 8: return (f32)__builtin_fabs((f64)a-(f64)b);
+    case 10: return (f32)(2.0-(f64)a*(f64)b);
+    case 11: return (f32)((3.0-(f64)a*(f64)b)*0.5);
+  }
+  return swr_fop2_32(sel,a,b); }
+static inline f64 swr_fop2i_64(int sel, f64 a, f64 b){
+  if(fp_plain64_(a) && fp_plain64_(b)) switch(sel){
+    case 4: case 6: return FPI_MINMAX_(64,u64,a,b,>,&);
+    case 5: case 7: return FPI_MINMAX_(64,u64,a,b,<,|);
+    case 8: return __builtin_fabs(a-b);
+    case 10: return fp_fma64(-a,b,2.0);
+    case 11: return fp_fma64(-a,b,3.0)/2.0;
+  }
+  return swr_fop2_64(sel,a,b); }
 f32 fp_frintx32(f32 x); f64 fp_frintx64(f64 x);
 /* rm: 0 RNE, 1 +inf, 2 -inf, 3 zero, 4 RNA, 5 use FPCR */
 
