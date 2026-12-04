@@ -1,0 +1,34 @@
+--- a/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
++++ b/src/amd/vulkan/winsys/ps5/radv_ps5_winsys.c
+@@ -87,6 +87,22 @@
+ /* Before sleeping, the marker is checked in a loop for this long: most waits
+  * end well inside a millisecond (PS5_Vulkan R36). */
+ #define RADV_PS5_SPIN_NS UINT64_C(1500000)
++/* Past the spin, the marker is checked every this many microseconds: RADV_PS5_WAIT_SLEEP_US (Orbitals: a wait that outlasts
++ * the spin returned up to a whole millisecond after the GPU finished), 1000 by default. Read once. */
++static unsigned
++radv_ps5_wait_sleep_us(void)
++{
++   static int us = -1;
++   int v = __atomic_load_n(&us, __ATOMIC_RELAXED);
++   if (v < 0) {
++      const char *e = getenv("RADV_PS5_WAIT_SLEEP_US");
++      v = e ? atoi(e) : 1000;
++      if (v < 10 || v > 1000)
++         v = 1000;
++      __atomic_store_n(&us, v, __ATOMIC_RELAXED);
++   }
++   return (unsigned)v;
++}
+ 
+ bool
+ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
+@@ -116,7 +132,7 @@
+       if (now < spin_until)
+          __builtin_ia32_pause();
+       else
+-         radv_ps5_sleep_us(1000);
++         radv_ps5_sleep_us(radv_ps5_wait_sleep_us());
+    }
+ }
+ 
