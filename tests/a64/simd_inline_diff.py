@@ -98,7 +98,7 @@ def fam_f3same():
 def fam_f2misc():
     # floating point two-register misc (a64.fp_2misc): FCVT{N,M,A,P,Z}{S,U}, SCVTF/UCVTF, FRECPE/FRSQRTE, FCVTL(2)/FCVTN(2), FCM* #0
     Q = random.randrange(2); U = random.randrange(2); size = random.randrange(4)
-    op = random.choice([0x0C, 0x0D, 0x0E, 0x16, 0x17, 0x1A, 0x1B, 0x1C, 0x1D])
+    op = random.choice([0x0C, 0x0D, 0x0E, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1F])   # 0x18 / 0x19 FRINT*, 0x1F FSQRT
     return (Q << 30) | (U << 29) | 0x0E200800 | (size << 22) | (op << 12) | (r5() << 5) | r5()
 
 
@@ -108,7 +108,21 @@ def fam_fscalar():
     U = random.randrange(2); size = random.randrange(4); k = random.randrange(3)
     if k == 0: return (U << 29) | 0x5E200400 | (size << 22) | (r5() << 16) | (random.choice([0x18, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F]) << 11) | (r5() << 5) | r5()
     if k == 1: return (U << 29) | 0x5E200800 | (size << 22) | (random.choice([0x0C, 0x0D, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D]) << 12) | (r5() << 5) | r5()
+    if k == 2 and random.randrange(2): return 0x7E30D800 | (r5() << 5) | r5()   # FADDP Sd, Vn.2S
     return 0x7E70D800 | (r5() << 5) | r5()
+
+
+def fam_selem():
+    # FMUL / FMLA / FMLS by element, scalar (a64.fast_simd_elem from SIMD_DP2)
+    dbl = random.randrange(2); op = random.choice([1, 5, 9]); H = random.randrange(2); L = 0 if dbl else random.randrange(2); M = random.randrange(2)
+    return 0x5F000000 | ((3 if dbl else 2) << 22) | (L << 21) | (M << 20) | ((r5() & 15) << 16) | (op << 12) | (H << 11) | (r5() << 5) | r5()
+
+
+def fam_ushl():
+    # USHL (vector): shift counts near and past the lane width, both signs
+    Q = random.randrange(2); size = random.randrange(4)
+    if size == 3: Q = 1
+    return (Q << 30) | 0x2E204400 | (size << 22) | (r5() << 16) | (r5() << 5) | r5()
 
 
 def fam_felem():
@@ -177,7 +191,7 @@ def fam_misc3():
 
 
 FZ = len(sys.argv) > 4 and sys.argv[4] == 'fz'   # flush to zero, as the game sets FPCR.FZ in gameplay (MXCSR FTZ+DAZ)
-fams = [fam_perm, fam_ext, fam_2misc, fam_3same, fam_ld1, fam_shimm, fam_3diff, fam_narrow, fam_3int, fam_f3same, fam_felem, fam_ld1lane, fam_movi, fam_ielem, fam_addlp, fam_bsel, fam_misc3, fam_f2misc, fam_fscalar]
+fams = [fam_perm, fam_ext, fam_2misc, fam_3same, fam_ld1, fam_shimm, fam_3diff, fam_narrow, fam_3int, fam_f3same, fam_felem, fam_ld1lane, fam_movi, fam_ielem, fam_addlp, fam_bsel, fam_misc3, fam_f2misc, fam_fscalar, fam_selem, fam_ushl]
 cases = []
 # Cover both widths and both signs of the packed float accumulate, including accumulator/source aliasing.
 for q in range(2):

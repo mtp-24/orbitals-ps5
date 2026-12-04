@@ -196,6 +196,25 @@ RtAPI g_rtapi={swr_svc,rt_undef,rt_note_hint,rt_ticks,rt_brk,rt_fpcr,rt_sev,rt_w
 /* SWR_MODULE_INTERFACE_END */
 
 /* ============================================================ system errors */
+/* After a crash on a game thread: the guest stack, the other threads, and whether the objects the crashing frame points at change
+   while the other threads still run. The level-load crash (a copy from {Data=NULL, Num=12}, once in ~100 runs) looks like another
+   thread caught part-way through an array assign: if the 32 bytes around a frame pointer differ 200 ms later, another thread was
+   writing them (a race in the game); unchanged, the source was stale or freed. */
+static void crash_race_check(CPU* c){
+  u64 sp=c->x[31], fp=c->x[29];
+  if(sp>=0x10000 && guest_span_readable(sp,0x800,8))
+    for(u64 a=sp; a<sp+0x800; a+=0x20) logf_(0,"  stack %llx: %llx %llx %llx %llx\n",(unsigned long long)a,(unsigned long long)gr64(a),(unsigned long long)gr64(a+8),(unsigned long long)gr64(a+16),(unsigned long long)gr64(a+24));
+  enum { NP = 16 }; u64 ptr[NP], before[NP][4]; int np=0;
+  for(int r=0;r<29 && np<NP;r++){ u64 p=c->x[r]; if(p>=0x10010 && !(p&7) && guest_span_readable(p-0x10,0x20,8)) ptr[np++]=p; }
+  if(fp>=0x10000 && guest_span_readable(fp,0x40,8))
+    for(u64 a=fp; a<fp+0x40 && np<NP; a+=8){ u64 p=gr64(a); if(p>=0x10010 && !(p&7) && guest_span_readable(p-0x10,0x20,8)) ptr[np++]=p; }
+  for(int i=0;i<np;i++) for(int w=0;w<4;w++) before[i][w]=gr64(ptr[i]-0x10+w*8);
+  struct timespec ts={0,200000000}; nanosleep(&ts,NULL);
+  for(int i=0;i<np;i++){ u64 now[4]; int same=1; for(int w=0;w<4;w++){ now[w]=gr64(ptr[i]-0x10+w*8); same&= now[w]==before[i][w]; }
+    logf_(0,"  %s %llx-0x10: %llx %llx %llx %llx%s",same?"unchanged":"CHANGED  ",(unsigned long long)ptr[i],(unsigned long long)before[i][0],(unsigned long long)before[i][1],(unsigned long long)before[i][2],(unsigned long long)before[i][3],same?"\n":"");
+    if(!same) logf_(0," -> %llx %llx %llx %llx\n",(unsigned long long)now[0],(unsigned long long)now[1],(unsigned long long)now[2],(unsigned long long)now[3]); }
+  extern void kernel_dump_threads(void); kernel_dump_threads(); }
+
 void crash_report(void* host_pc, void* fault, int sig){
   KThread* t=kthread_cur();
   u64 ga=(u64)((u8*)fault-g_mem);
@@ -208,7 +227,7 @@ void crash_report(void* host_pc, void* fault, int sig){
   if(g_mod){ /* closest recompiled fn below host pc */
     u64 best=0, ga2=0; for(u32 i=0;i<g_mod->nentries;i++){ u64 f=(u64)(size_t)g_mod->entry_fn[i]; if(f<=(u64)(size_t)host_pc && f>best){ best=f; ga2=g_mod->entry_addr[i]; } }
     if(best && (u64)(size_t)host_pc-best<0x100000) logf_(0,"  inside the recompiled code of game function %llx (+%llx on the host)\n",(unsigned long long)ga2,(unsigned long long)((u64)(size_t)host_pc-best)); }
-  if(t){ logf_(0,"  thread %llu (%s)\n",(unsigned long long)t->id,t->name); kernel_dump_regs(&t->cpu); }
+  if(t){ logf_(0,"  thread %llu (%s)\n",(unsigned long long)t->id,t->name); kernel_dump_regs(&t->cpu); crash_race_check(&t->cpu); }
   save_hints();
   fatal("The game crashed (invalid memory access). See the .log.");
 }

@@ -1294,6 +1294,11 @@ def fp_2misc(w, Q, U, size, op, rn, rd):
         for i in range(lanes): s += ('r.df[%d]=(f64)a.d[%d]; ' if sz else 'r.f[%d]=(f32)a.s[%d]; ') % (i, i)
     elif k == 0x3D:   # FRECPE
         for i in range(lanes): s += ('r.df[%d]=fp_recpe64(a.df[%d]); ' if sz else 'r.f[%d]=swr_frecpe_32(a.f[%d]); ') % (i, i)
+    elif k in (0x18, 0x38, 0x19, 0x39, 0x58):   # FRINTN FRINTP FRINTM FRINTZ FRINTA (FRINTX / FRINTI read FPCR: swr_simd)
+        rmode = {0x18: 0, 0x38: 1, 0x19: 2, 0x39: 3, 0x58: 4}[k]
+        for i in range(lanes): s += ('r.df[%d]=fp_round(a.df[%d],%d); ' if sz else 'r.f[%d]=fp_round32(a.f[%d],%d); ') % (i, i, rmode)
+    elif k == 0x7F:   # FSQRT
+        for i in range(lanes): s += ('r.df[%d]=fp_sqrt64(a.df[%d]); ' if sz else 'r.f[%d]=fp_sqrt32(a.f[%d]); ') % (i, i)
     elif k == 0x7D:   # FRSQRTE
         for i in range(lanes): s += ('r.df[%d]=fp_rsqrte64(a.df[%d]); ' if sz else 'r.f[%d]=swr_frsqrte_32(a.f[%d]); ') % (i, i)
     else: return None
@@ -1324,9 +1329,45 @@ def fast_simd_scalar_fp(w):
         elif k == 0x7D and sz: e = 'r.df[0]=fp_rsqrte64(a.df[0]); '                                  # FRSQRTE
         else: return None
         return '{ V128 a=c->v[%d], r; %s%sc->v[%d]=r; }' % (rn, z, e, rd)
+    if (w & 0xFFFFFC00) == 0x7E30D800:   # FADDP Sd, Vn.2S
+        return '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; r.f[0]=FNAN2_32(a.f[0]+a.f[1],a.f[0],a.f[1]); c->v[%d]=r; }' % (rn, rd)
     if (w & 0xFFFFFC00) == 0x7E70D800:   # FADDP Dd, Vn.2D: swr_simd's scalar pairwise sum
         return '{ V128 a=c->v[%d], r; r.df[0]=a.df[0]+a.df[1]; r.d[1]=0; c->v[%d]=r; }' % (rn, rd)
     return None
+
+
+def fast_simd_elem(w):
+    """FMUL / FMLA / FMLS by element, vector and scalar. The scalar forms (FMUL Dd, Dn, Vm.D[i], Unreal's double maths: 3,400 sites in
+    Orbitals) decode in SIMD_DP2, which only tried fast_simd_scalar_fp, so they all went through swr_simd until 2026-12-05"""
+    if not ((w & 0x9F000400) == 0x0F000000 or (w & 0xDF000400) == 0x5F000000): return None
+    Q = (w >> 30) & 1; U = (w >> 29) & 1; size = (w >> 22) & 3
+    rd, rn = w & 31, (w >> 5) & 31
+    scalar = (w >> 28) & 1
+    op = (w >> 12) & 15
+    if U or op not in (1, 5, 9) or size < 2: return None
+    sz = size & 1; L = (w >> 21) & 1; H = (w >> 11) & 1; Mb = (w >> 20) & 1
+    if sz and L: return None
+    idx = H if sz else (H << 1) | L; m = (Mb << 4) | (w >> 16) & 15
+    if scalar: lanes = 1
+    else:
+        if sz and not Q: return None
+        lanes = 2 if sz else (4 if Q else 2)
+    T = 'df' if sz else 'f'
+    if not scalar:   # vector forms: the element broadcast, one host vector op (cpu.h v_fmla32e / v_fmla64e / v_fmul32e)
+        if op in (1, 5):
+            return 'v_fmla64e(c,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, op == 5) if sz else 'v_fmla32e(c,%d,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, Q, op == 5)
+        if not sz: return 'v_fmul32e(c,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, Q)
+    s = '{ V128 a=c->v[%d], r=c->v[%d]; %s e=c->v[%d].%s[%d]; ' % (rn, rd, 'f64' if sz else 'f32', m, T, idx)
+    if scalar or op == 9: s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; %s e=c->v[%d].%s[%d]; ' % (rn, 'f64' if sz else 'f32', m, T, idx)
+    if scalar and op != 9: s = '{ V128 a=c->v[%d], r; %s d0=c->v[%d].%s[0]; r.d[0]=0; r.d[1]=0; %s e=c->v[%d].%s[%d]; ' % (
+        rn, 'f64' if sz else 'f32', rd, T, 'f64' if sz else 'f32', m, T, idx)
+    for i in range(lanes):
+        prev = 'd0' if scalar else 'r.%s[%d]' % (T, i)
+        W = '64' if sz else '32'; a_ = '%sa.%s[%d]' % ('-' if op == 5 else '', T, i)
+        if op == 9: s += 'r.%s[%d]=FNAN2_%s(a.%s[%d]*e,a.%s[%d],e); ' % (T, i, W, T, i, T, i)
+        else: s += 'r.%s[%d]=FNAN3_%s(FMLA%s(%s,%s,e),%s,%s,e); ' % (T, i, W, W, prev, a_, prev, a_)
+    if not Q and not scalar: s += 'r.d[1]=0; '
+    return s + 'c->v[%d]=r; }' % rd
 
 
 def fast_simd(g):
@@ -1412,6 +1453,15 @@ def fast_simd(g):
             if sz and not Q: return None
             lanes = 2 if sz else (4 if Q else 2); T = 'df' if sz else 'f'
             fe = None; acc = None
+            if U == 1 and hi == 0 and op == 0x1A:   # FADDP (vector): lane i the sum of a pair, a's pairs then b's; ARM's NaN rules as FADD
+                W = '64' if sz else '32'; h = lanes // 2
+                s = '{ V128 a=c->v[%d], b=c->v[%d], r; ' % (rn, rm)
+                for i in range(lanes):
+                    src, k = ('a', 2 * i) if i < h else ('b', 2 * (i - h))
+                    x, y = '%s.%s[%d]' % (src, T, k), '%s.%s[%d]' % (src, T, k + 1)
+                    s += 'r.%s[%d]=FNAN2_%s(%s+%s,%s,%s); ' % (T, i, W, x, y, x, y)
+                if not Q: s += 'r.d[1]=0; '
+                return s + 'c->v[%d]=r; }' % rd
             if U == 0 and hi == 0 and op == 0x1A: fe = 'a.%s[%%d]+b.%s[%%d]'
             elif U == 0 and hi == 1 and op == 0x1A: fe = 'a.%s[%%d]-b.%s[%%d]'
             elif U == 1 and hi == 0 and op == 0x1B: fe = 'a.%s[%%d]*b.%s[%%d]'
@@ -1446,38 +1496,19 @@ def fast_simd(g):
                     s += 'r.%s[%d]=FNAN2_%s(%s,a.%s[%d],b.%s[%d]); ' % (T, i, W, (fe % (T, T)) % (i, i), T, i, T, i)
             if not Q: s += 'r.d[1]=0; '
             return s + 'c->v[%d]=r; }' % rd
+        if op == 0x08 and U and (Q or size < 3):   # USHL: each lane by the signed low byte of b's lane, left or (negative) logical right
+            eb = 8 << size; n = (128 if Q else 64) // eb; T = LT[eb]; ct = {8: 'u8', 16: 'u16', 32: 'u32', 64: 'u64'}[eb]
+            s = '{ V128 a=c->v[%d], b=c->v[%d], r; r.d[1]=0; ' % (rn, rm)
+            for i in range(n):
+                s += '{ int s_=(i8)(u8)b.%s[%d]; r.%s[%d]= s_>=0? (s_<%d? (%s)(a.%s[%d]<<s_) : 0) : (s_>-%d? (%s)(a.%s[%d]>>-s_) : 0); } ' % (
+                    T, i, T, i, eb, ct, T, i, eb, ct, T, i)
+            return s + 'c->v[%d]=r; }' % rd
         if op == 0x10 and (Q or size < 3):   # integer ADD/SUB: one padd* / psub*
             VT = _VU[8 << size]
             return vput(rd, '(VGET(%s,%d)%sVGET(%s,%d))' % (VT, rn, '-' if U else '+', VT, rm), Q)
         return None
-    # FMUL/FMLA/FMLS by element, vector + scalar
-    if (w & 0x9F000400) == 0x0F000000 or (w & 0xDF000400) == 0x5F000000:
-        scalar = (w >> 28) & 1
-        op = (w >> 12) & 15
-        if U or op not in (1, 5, 9) or size < 2: return None
-        sz = size & 1; L = (w >> 21) & 1; H = (w >> 11) & 1; Mb = (w >> 20) & 1
-        if sz and L: return None
-        idx = H if sz else (H << 1) | L; m = (Mb << 4) | (w >> 16) & 15
-        if scalar: lanes = 1
-        else:
-            if sz and not Q: return None
-            lanes = 2 if sz else (4 if Q else 2)
-        T = 'df' if sz else 'f'
-        if not scalar:   # vector forms: the element broadcast, one host vector op (cpu.h v_fmla32e / v_fmla64e / v_fmul32e)
-            if op in (1, 5):
-                return 'v_fmla64e(c,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, op == 5) if sz else 'v_fmla32e(c,%d,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, Q, op == 5)
-            if not sz: return 'v_fmul32e(c,%d,%d,%d,%d,%d);' % (rd, rn, m, idx, Q)
-        s = '{ V128 a=c->v[%d], r=c->v[%d]; %s e=c->v[%d].%s[%d]; ' % (rn, rd, 'f64' if sz else 'f32', m, T, idx)
-        if scalar or op == 9: s = '{ V128 a=c->v[%d], r; r.d[0]=0; r.d[1]=0; %s e=c->v[%d].%s[%d]; ' % (rn, 'f64' if sz else 'f32', m, T, idx)
-        if scalar and op != 9: s = '{ V128 a=c->v[%d], r; %s d0=c->v[%d].%s[0]; r.d[0]=0; r.d[1]=0; %s e=c->v[%d].%s[%d]; ' % (
-            rn, 'f64' if sz else 'f32', rd, T, 'f64' if sz else 'f32', m, T, idx)
-        for i in range(lanes):
-            prev = 'd0' if scalar else 'r.%s[%d]' % (T, i)
-            W = '64' if sz else '32'; a_ = '%sa.%s[%d]' % ('-' if op == 5 else '', T, i)
-            if op == 9: s += 'r.%s[%d]=FNAN2_%s(a.%s[%d]*e,a.%s[%d],e); ' % (T, i, W, T, i, T, i)
-            else: s += 'r.%s[%d]=FNAN3_%s(FMLA%s(%s,%s,e),%s,%s,e); ' % (T, i, W, W, prev, a_, prev, a_)
-        if not Q and not scalar: s += 'r.d[1]=0; '
-        return s + 'c->v[%d]=r; }' % rd
+    f = fast_simd_elem(w)
+    if f: return f
     # DUP / INS / UMOV
     if (w & 0x9FE08400) == 0x0E000400:
         imm5 = (w >> 16) & 31; imm4 = (w >> 11) & 15; op = U
@@ -1527,7 +1558,7 @@ def _(g):
         eb = 8 << size; idx = imm5 >> (size + 1)
         return '{ u64 e_=c->v[%d].%s[%d]; c->v[%d].d[0]=e_; c->v[%d].d[1]=0; }' % ((w >> 5) & 31, _UT[eb], idx, w & 31, w & 31)
     if g.static and _NO_INLINE_SIMD not in ('1', 'float'):   # scalar floating point (the scalar forms decode here, not in SIMD_DP)
-        f = fast_simd_scalar_fp(w)
+        f = fast_simd_scalar_fp(w) or fast_simd_elem(w)
         if f: return f
     return simd_fallback(g)
 
