@@ -13,6 +13,7 @@
 enum { SPLIT_MIN = 24 };
 static int g_one = 1;
 int vkc_int(const char *name, int def) { (void)name; (void)def; return g_one; }
+static void LOG(const char *f, ...) { (void)f; }   // (split_survey's line)
 #include "hle_split.h"
 #include "split_pick_ref.h"
 // The two walks' pick with the target moved to `target` draws and no quarter rule: the earliest accepted candidate nearest it
