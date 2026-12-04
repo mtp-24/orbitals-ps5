@@ -589,7 +589,7 @@ static void split_path(const char* argv0){
      caches live in one folder of the console's writable /data */
   (void)argv0; strcpy(g_exedir,"/data/orbitals/"); strcpy(g_exename,"Orbitals"); plat_mkdir("/data/orbitals");
   { extern void plat_env_file(const char*); plat_env_file("/data/orbitals/Orbitals.env"); }
-  { extern void pgo_start(void) __attribute__((weak)); if(pgo_start) pgo_start(); }   /* PS5_PGO=gen builds: NXRT_PGO's writer */
+  { extern void pgo_start(void); pgo_start(); }   /* NXRT_PGO's writer (pgo_ps5.c; counts only in a PS5_PGO=gen build) */
   return;
 #endif
   char p[1024]; strncpy(p,argv0?argv0:"",1023); p[1023]=0;

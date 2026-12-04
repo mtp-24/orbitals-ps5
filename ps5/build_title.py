@@ -37,7 +37,7 @@ NVN = RT / "nvn"
 # the runtime's sources on the console: plat.c's place is plat_ps5.c; no GL, no SDL, no optional codecs yet
 RT_SOURCES = [("plat_ps5" if s == "plat" else s) for s in RUNTIME_SRC] + [
     "gpu_nogl", "shader_proc", "backend_ps5", "input_script", "prof_ps5", *(["tls_count_ps5"] if os.environ.get("SWR_TLS_COUNT") else []),
-    *(["pgo_ps5"] if os.environ.get("PS5_PGO") == "gen" else []), "entry", "host1x", "edenvk_stub"]
+    "pgo_ps5", "entry", "host1x", "edenvk_stub"]
 ATTRIBUTE3 = 0x40 | 0x40000   # param.json: may ask for 119.88 Hz, declares VRR (title_setup)
 NVN_SKIP = {"vk_window.c", "vk_window_hwnd.c", "vk_window_x11.c"}   # the other systems' windows (host/vk_window_ps5.c)
 COMMON = ["-march=znver2", "-fPIC", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",

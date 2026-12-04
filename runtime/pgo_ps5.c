@@ -103,6 +103,7 @@ void pgo_start(void){
   static int started; const char* e=getenv("NXRT_PGO");
   if(!e || !*e || started) return;
   started=1;
+  if(!PGO_CNT_BEGIN || PGO_CNT_END<=PGO_CNT_BEGIN){ fprintf(stderr,"pgo: NXRT_PGO set, but this build counts nothing (PS5_PGO=gen)\n"); return; }
   pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a,128*1024);
   if(!pthread_create(&t,&a,pgo_thread,strdup(e))) pthread_detach(t);
   pthread_attr_destroy(&a);
