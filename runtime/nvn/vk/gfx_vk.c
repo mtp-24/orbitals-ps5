@@ -5,6 +5,7 @@
 #include "gfx_rename.h"
 #include "gfx_ops.h"
 #include "vk_internal.h"
+#include "nvn_timeline.h"
 #include "vk_window.h"
 #include "vk_submit.h"
 #include "vk_present.h"
@@ -125,6 +126,7 @@ void gfx_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
 }
 void gfx_sub_fill(uint64_t dst, uint64_t n, uint32_t value) { vkr_fill(dst, n, value); }
 void vk_note_fence_sync(sync_t *s) {
+    NVN_TL(TL_CBFENCE, s, 0, 0);
     atomic_fetch_add(&s_fences, 1);
     if (!SC.nsync && g_swr_trace_on) SC.fence_t0 = swr_trace_ts();
     if (SC.nsync == SC.csync) { SC.csync = SC.csync ? 2 * SC.csync : 32; SC.syncs = realloc(SC.syncs, (size_t)SC.csync * sizeof *SC.syncs); }
@@ -137,7 +139,7 @@ void gfx_sub_counter(uint64_t addr, uint32_t type) { vks_post_counter(addr, type
 typedef struct { sync_t **syncs; int n; void (*fn)(void *, uint64_t); void *arg; } commit_note;
 static void commit_done(void *p, uint64_t v) {
     commit_note *c = p;
-    for (int i = 0; i < c->n; i++) nvn_sync_publish(c->syncs[i], 1, v);
+    for (int i = 0; i < c->n; i++) { nvn_sync_publish(c->syncs[i], 1, v); NVN_TL(TL_PUBLISH, c->syncs[i], v, 0); }
     if (c->fn) c->fn(c->arg, v);
     free(c->syncs); free(c);
 }

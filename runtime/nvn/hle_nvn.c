@@ -20,6 +20,7 @@
 #include "nvn_present_history.h"
 #include "nvn_timestamp.h"
 #include "nvn_dirty.h"
+#include "nvn_timeline.h"   // NXRT_NVN_TIMELINE: the wait chain for offline analysis
 #include "nxs_rt.h"
 // A pool the GPU writes (nvn_mtl.m mtl_pool_gpu_written): marked when the command is recorded, so a texture's first use comes after it
 volatile int nvn_pool_gpuw_new;
@@ -719,7 +720,7 @@ NVN(nvnSyncFinalize, void, NVNsync *s) { ((sync_t *)s)->magic = 0; }
 NVN(nvnSyncSetDebugLabel, void, NVNsync *s, const char *l) { (void)s; (void)l; }
 // Fence = "all commands previously submitted to the queue have completed": record the fence value of the most recent submit (with asynchronous submission, possibly still
 // a queued submission's sequence number, resolved when it is waited on)
-NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) { (void)q; (void)c; (void)f; uint64_t value = aq_fence_now(); nvn_sync_publish((sync_t *)s, 1, value);
+NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f) { (void)q; (void)c; (void)f; uint64_t value = aq_fence_now(); nvn_sync_publish((sync_t *)s, 1, value); NVN_TL(TL_QFENCE, s, value, 0);
     if (trs_on()) LOG("[sync] queue fence %p -> %llx", (void *)s, (unsigned long long)value); }
 // A sync object that was never fenced waits until timeout, as on a real device; a fenced one is released only after the GPU has actually completed up to that fence value
 // A GPU-side wait on a sync: the host has a single Metal queue that executes submissions in order, so commands before the fence are always done first and nothing needs waiting. A sync not fenced yet (fenced later by another thread) is not waited for here; logged once
@@ -775,7 +776,9 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     unsigned fd = nvn_sync_kind(o);
     uint64_t fv = nvn_sync_value(o);
     uint64_t t0 = trace ? now_ns() : 0;
+    if (timeout) NVN_TL(TL_WAIT_BEGIN, s, fv, (uint64_t)fd << 1 | (timeout == UINT64_MAX));
     NVNsyncWaitResult r = sync_wait_(s, timeout);
+    if (timeout) NVN_TL(TL_WAIT_END, s, r, 0);
     if (trace) {
         uint64_t elapsed = now_ns() - t0;
         char caller[160];
@@ -800,11 +803,11 @@ static NVNsyncWaitResult sync_wait_(const NVNsync *s, uint64_t timeout) {
         TRS1("nvnSyncWait (translation)");
         kind = nvn_sync_kind(o);
     }
-    if (!kind) { sync_tr_count(now_ns() - tr0, &ah); return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }
+    if (!kind) { sync_tr_count(now_ns() - tr0, &ah); if (timeout) NVN_TL(TL_WAIT_TR, s, 0, 0); return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }
     int (*w)(uint64_t, uint64_t) = kind == 2 ? gfx_wait_acq : gfx_wait;
     uint64_t queued_value = nvn_sync_value(o), fv = queued_value;
     int resolved = aq_resolve(&fv, timeout);   // a queued submission's fence: its translation first
-    sync_tr_count(now_ns() - tr0, &ah);
+    sync_tr_count(now_ns() - tr0, &ah); if (timeout) NVN_TL(TL_WAIT_TR, s, fv, 0);
     if (!resolved) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     if (fv != queued_value)
         __atomic_compare_exchange_n(&o->fence, &queued_value, fv, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
@@ -1001,7 +1004,7 @@ static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) { return cmd_alloc_keep(o, si
 // (nvn_obj.h draw_rec): Breath of the Wild sums one scratch recording per mesh and per shape and render pass into each model's prerecorded commands, and with an
 // 8-byte BEGIN on each of several hundred recordings a model came out a 4 KB page over its resource size table entry
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
-    cmd_t *o = CB(c);
+    cmd_t *o = CB(c); NVN_TL(TL_BEGINREC, c, 0, 0);
     if (o->recording) LOG("[RED] BeginRecording re-entered");
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
 }
@@ -1009,6 +1012,7 @@ NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
     uint8_t *p = cmd_alloc_keep(o, 8, 0); put_hdr(p, OP_END, 8);   // nothing follows: the END may take the segment's last bytes
     o->recording = 0;
+    NVN_TL(TL_ENDREC, c, o->begin, o->used);
     return (NVNcommandHandle)o->begin;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
@@ -1449,6 +1453,7 @@ static void aq_committed(void *arg, uint64_t v) {   // a worker's submission com
     pthread_mutex_lock(&g_aq_mu); aq_finish((uint64_t)(uintptr_t)arg, v); pthread_mutex_unlock(&g_aq_mu);
 }
 static void aq_finish(uint64_t seq, uint64_t f) {
+    NVN_TL(TL_DONE, seq, f, 0);
     g_aq_f[seq % AQ_FN].fence = f; g_aq_f[seq % AQ_FN].seq = seq;
     g_aq_fin[seq % AQ_N] = 1;
     uint64_t d = atomic_load(&g_aq_done);
@@ -1475,10 +1480,10 @@ static unsigned __stdcall w1_main(void *arg) {
             g_w1.walked = sseq; g_w1.serial = sserial; g_w1.dirty = 1;   // before its commit ends the op: a queue's finalize then sees the hand-off (par_state_lock)
             pthread_mutex_unlock(&g_aq_mu);
             w0_wait_begun(w0t);
-            uint64_t t0 = now_ns();
+            uint64_t t0 = now_ns(); NVN_TL(TL_W1_BEGIN, sseq, 0, 0);
             pthread_mutex_lock(&g_sub_mu1); gfx_state_walk(1, sserial, h1, n1, cut); pthread_mutex_unlock(&g_sub_mu1);   // (a queue's finalize takes it: par_state_lock)
-            atomic_fetch_add(&g_w1_walk_ns, now_ns() - t0);
-            submit_on(1, sticket, aq_committed, (void *)(uintptr_t)sseq, sserial, so, n2, h2, NULL);
+            atomic_fetch_add(&g_w1_walk_ns, now_ns() - t0); NVN_TL(TL_W1_WALKED, sseq, 0, 0);
+            submit_on(1, sticket, aq_committed, (void *)(uintptr_t)sseq, sserial, so, n2, h2, NULL); NVN_TL(TL_W1_END, sseq, 0, 0);
             atomic_fetch_add(&g_w1_ns, now_ns() - t0); free(h1); free(h2);
             pthread_mutex_lock(&g_aq_mu);
             g_w1.busy = 0;   // (its state is the op's end: walked, serial and dirty were set when it took the half)
@@ -1513,6 +1518,7 @@ static unsigned __stdcall aq_main(void *arg) {
     int par = par_on();
     if (par) { uintptr_t th = _beginthreadex(NULL, 0, w1_main, NULL, 0, NULL); if (!th) die("cannot start the second NVN translation thread"); CloseHandle((HANDLE)th); }
     for (;;) {
+        nvn_tl_poll();
         pthread_mutex_lock(&g_aq_mu);
         if (par && g_w1.busy) { uint64_t tw = now_ns(); while (g_w1.busy) pthread_cond_wait(&g_w1_cv, &g_aq_mu); atomic_fetch_add(&g_w0_wait_ns, now_ns() - tw); }
         while (atomic_load(&g_aq_head) == g_aq_tail || (par && g_w1.busy)) pthread_cond_wait(g_w1.busy ? &g_w1_cv : &g_aq_cv, &g_aq_mu);
@@ -1525,7 +1531,8 @@ static unsigned __stdcall aq_main(void *arg) {
             gfx_state_copy(0, 1, op.serial);   // worker 1's starting point for what comes after this op (it walks this op from here)
             g_w0.seq = seq; g_w0.serial = op.serial; g_w0.ticket = ticket; g_w0.h = op.h; g_w0.n = op.n; g_w0.active = 1;
             int cl = 0; uint32_t total = 0, before = 0;
-            if (split_on() && (cut = split_pick(op.h, op.n, &cl, &total, &before))) {
+            if (split_on()) { cut = split_pick(op.h, op.n, &cl, &total, &before); NVN_TL(TL_SPLIT, seq, total, cut ? before : 0); }
+            if (cut) {
                 uint64_t *h1 = malloc((size_t)(cl + 1) * sizeof *h1), *h2 = malloc((size_t)(op.n - cl) * sizeof *h2);
                 if (h1 && h2) {
                     memcpy(h1, op.h, (size_t)(cl + 1) * sizeof *h1);
@@ -1538,6 +1545,7 @@ static unsigned __stdcall aq_main(void *arg) {
             pthread_cond_broadcast(&g_aq_cv);
         }
         pthread_mutex_unlock(&g_aq_mu);
+        NVN_TL(TL_OP_BEGIN, seq, op.kind, n0);
         uint64_t t0 = now_ns(), c0 = thread_cyc(), f = 0;
         if (op.kind == 1) { f = submit_on(0, ticket, par && !cut ? aq_committed : NULL, (void *)(uintptr_t)seq, op.serial, op.origin_ll, n0, op.h, cut); atomic_fetch_add(&g_w0_sub_ns, now_ns() - t0); }   // split: the op is done at the second half's commit
         else if (op.kind == 2) {
@@ -1546,7 +1554,7 @@ static unsigned __stdcall aq_main(void *arg) {
             gfx_leave();
             op.ticket = tk;
         }
-        atomic_fetch_add(&g_aq_ns, now_ns() - t0); atomic_fetch_add(&g_aq_cyc, thread_cyc() - c0);
+        atomic_fetch_add(&g_aq_ns, now_ns() - t0); atomic_fetch_add(&g_aq_cyc, thread_cyc() - c0); NVN_TL(TL_OP_END, seq, op.kind, 0);
         pthread_mutex_lock(&g_aq_mu);
         if (op.kind == 1 && par) { g_w0.active = 0; g_w0.h = NULL; }   // (worker 1 copied the list it walks under this lock)
         if (op.kind == 1) free(op.h);
@@ -1650,7 +1658,8 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
         aop_t op = {1, 0, ((const queue_t *)q)->serial, ((const queue_t *)q)->origin_ll, n, malloc((size_t)(n ? n : 1) * sizeof(uint64_t))};
         if (!op.h) die("asynchronous submission: out of memory");
         memcpy(op.h, h, (size_t)n * sizeof(uint64_t));
-        aq_push(&op);
+        uint64_t seq = aq_push(&op);
+        if (g_tl_state == 1) { NVN_TL(TL_SUBMIT, seq, n, ((const queue_t *)q)->serial); for (int i = 0; i < n && i < 64; i++) NVN_TL(TL_SUBLIST, seq, h[i], i); }
     } else submit_now(((const queue_t *)q)->serial, ((const queue_t *)q)->origin_ll, n, (const uint64_t *)h);
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0); atomic_fetch_add(&g_nvn_cyc, thread_cyc() - c0);
     TRS1("nvnQueueSubmitCommands");
