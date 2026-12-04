@@ -6,7 +6,7 @@ downloaded before the next start, and the console's Orbitals.ini and Orbitals.en
        LABEL@EBOOT[:...] runs that eboot (deployed when it is not the one on the console already), A-B-A-B across builds
 
   session.py acq --ini display_resolution=0,scene_resolution=0,ue_fps=60,profile=1 \\
-      off:NXRT_X=0 on:NXRT_NVN_LATE_NOW=1   (a run needs some KEY=VAL; parallel translation and the split are on by default)
+      off on:NXRT_NVN_LATE_NOW=1
 
 Goes over FTP and the relay (as bench.py --ftp). Writes build/ps5/runs/NAME/: console-before/ (the ini and env it found), and per run
 LABEL/ with bench.txt (the bench's lines), Orbitals.log and the profile-*.txt the run wrote. About 8 minutes a run plus 2 for the deploy.

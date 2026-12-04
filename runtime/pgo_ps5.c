@@ -71,7 +71,7 @@ static int pgo_write(const char* path){
     (uint64_t)(uintptr_t)cb-(uint64_t)(uintptr_t)db,   /* CountersDelta */
     0,                       /* BitmapDelta */
     (uint64_t)(uintptr_t)nb, /* NamesDelta */
-    0, 0,                    /* vtables (names size, count) */
+    0, 0,                    /* vtables (count, names size) */
     2,                       /* ValueKindLast */
   };
   char tmp[1100]; snprintf(tmp,sizeof tmp,"%s.part",path);

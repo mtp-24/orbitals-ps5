@@ -22,7 +22,7 @@ whose shape no longer matches. Make a new profile after the lifter or the genera
 
        PS5_PGO=gen PS5_PGO_PARTS=lift PS5_PGO_LIST=build/ps5/order/order.txt.pgo-list \
            python3.14 ps5/build_title.py --game games/orbitals
-       cp build/ps5/title/dist/PPSA99300/eboot.bin build/ps5/order/eboot-pgogen.bin
+       mkdir -p build/ps5/order && cp build/ps5/title/dist/PPSA99300/eboot.bin build/ps5/order/eboot-pgogen.bin
 
 3. The profile, from one gameplay session. The writer (runtime/pgo_ps5.c) clears the counters 60 s in and writes
    the file every 10 s.

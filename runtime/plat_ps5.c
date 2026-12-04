@@ -115,7 +115,7 @@ void pm_lock(PMutex* m){
   if(g_cnt_on) CNT_ADD(klock,1);
   if(!pthread_mutex_trylock(&m->l)) return;
   int spin=__atomic_load_n(&g_klock_spin,__ATOMIC_RELAXED);
-  if(spin<0){ const char* e=getenv("NXRT_KLOCK_SPIN"); spin= e? atoi(e) : 200; if(spin<0 || spin>100000) spin=0; __atomic_store_n(&g_klock_spin,spin,__ATOMIC_RELAXED); }
+  if(spin<0){ const char* e=getenv("NXRT_KLOCK_SPIN"); spin= e? atoi(e) : 200; if(spin<0) spin=0; if(spin>100000) spin=100000; __atomic_store_n(&g_klock_spin,spin,__ATOMIC_RELAXED); }
   u64 t0= g_cnt_on? plat_ns() : 0;
   int got=0;
   for(int i=0;i<spin && !got;i++){ __builtin_ia32_pause(); got= !pthread_mutex_trylock(&m->l); }

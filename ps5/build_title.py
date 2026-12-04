@@ -164,11 +164,13 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
         pgo_use = ""
     elif not pgo_use and default_profile.exists():
         pgo_use = str(default_profile)
-    #   PS5_PGO_PARTS=rt,nvn,lift  which of them count (all by default). A counting runtime froze Orbitals at the title,
-    #                every time, with or without the writer and with one translation thread (5 December): count lift only
-    parts = {p.strip() for p in os.environ.get("PS5_PGO_PARTS", "rt,nvn,lift").split(",") if p.strip()}
+    #   PS5_PGO_PARTS=lift  which parts count: lift (the default), rt, nvn, or several. A counting runtime (rt, nvn) froze
+    #                Orbitals at the title, every time, with or without the writer and with one translation thread (5 December)
+    parts = {p.strip() for p in os.environ.get("PS5_PGO_PARTS", "lift").split(",") if p.strip()}
     if pgo == "gen" and (not parts or parts - {"rt", "nvn", "lift"}):
         raise SystemExit(f"PS5_PGO_PARTS={os.environ.get('PS5_PGO_PARTS')!r}: one or more of rt, nvn, lift")
+    if pgo == "gen" and "lift" in parts and not pgo_list:
+        raise SystemExit("PS5_PGO=gen counts the lifted functions PS5_PGO_LIST names (ps5/pgo/README.md); give it, or PS5_PGO_PARTS without lift")
     if pgo == "gen":
         if "rt" in parts:
             rt.append("-fprofile-instr-generate")

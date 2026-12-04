@@ -33,6 +33,7 @@ def main():
             hits[names[i]] += n
     keep = [(n, s) for s, n in hits.items() if n >= a.min]
     keep.sort(key=lambda t: (-t[0], t[1]))
+    Path(a.o).parent.mkdir(parents=True, exist_ok=True)
     Path(a.o).write_text(''.join(s + '\n' for _, s in keep))
     if a.pgo_list:
         lst = [s for _, s in keep if s.startswith('F_')][:a.pgo_list]

@@ -86,15 +86,21 @@ static void waiter_del(KObj* o, KThread* t){
    time a wait or a wake needs them. On by default since sessions sync1/sync2 (5 December, gameplay moving): the three together
    +2.5 fps (44.7 to 47.3), p95 frame time 33 to 27 ms; NXRT_WAIT_SPIN_US=10 alone +1.4, NXRT_WAKE_LATE=1 +0.7, NXRT_KLOCK_SPIN +0.5.
    =0 turns each off:
-   NXRT_WAKE_LATE (1)   a wake made under g_klock signals the woken thread after g_klock is released (plat_ps5.c pm_unlock
+   NXRT_WAKE_LATE (1 on PS5) a wake made under g_klock signals the woken thread after g_klock is released (plat_ps5.c pm_unlock
                         calls kernel_wake_flush), so it does not wake up into a lock its waker still holds. Before any wait
                         on g_klock (sleep_nl) the queue is flushed as before. Thread objects are never freed (th_destroy),
                         so a queued thread stays valid.
    NXRT_WAIT_SPIN_US=N  (10) a wait watches its own woken flag for up to N us (g_klock released) before it sleeps */
+/* the late signal needs a pm_unlock that flushes (plat_ps5.c); plat.c's does not, so off there */
+#ifdef __PS5__
+#define PLAT_WAKE_LATE_DEFAULT 1
+#else
+#define PLAT_WAKE_LATE_DEFAULT 0
+#endif
 static int g_wake_late=-1; static i64 g_wait_spin_ns=-1;
 static void sync_env(void){
-  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); g_wake_late= !e || atoi(e)!=0; }
-  if(g_wait_spin_ns<0){ const char* e=getenv("NXRT_WAIT_SPIN_US"); i64 v= e? (i64)strtoll(e,NULL,10)*1000 : 10000; g_wait_spin_ns= v>0 && v<=1000000? v : 0; } }
+  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); g_wake_late= e? atoi(e)!=0 : PLAT_WAKE_LATE_DEFAULT; }
+  if(g_wait_spin_ns<0){ const char* e=getenv("NXRT_WAIT_SPIN_US"); i64 v= e? (i64)strtoll(e,NULL,10)*1000 : 10000; g_wait_spin_ns= v<=0? 0 : v>1000000? 1000000 : v; } }   /* (up to 1 ms) */
 enum { WQ_N = 64 };
 static __thread KThread* g_wq[WQ_N];
 static __thread int g_wqn;
