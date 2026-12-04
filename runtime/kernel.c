@@ -82,17 +82,19 @@ static void waiter_add(KObj* o, KThread* t){
 static void waiter_del(KObj* o, KThread* t){
   for(int i=0;i<o->nwait;i++) if(o->waiters[i]==t){ o->waiters[i]=o->waiters[--o->nwait]; return; } }
 
-/* Guest kernel sync switches (borrowed from recompia's kernel_sync and os_posix_sync; all off by default, read once after
-   Orbitals.env, the first time a wait or a wake needs them):
-   NXRT_WAKE_LATE=1     a wake made under g_klock signals the woken thread after g_klock is released (plat_ps5.c pm_unlock
+/* Guest kernel sync switches (borrowed from recompia's kernel_sync and os_posix_sync), read once after Orbitals.env, the first
+   time a wait or a wake needs them. On by default since sessions sync1/sync2 (5 December, gameplay moving): the three together
+   +2.5 fps (44.7 to 47.3), p95 frame time 33 to 27 ms; NXRT_WAIT_SPIN_US=10 alone +1.4, NXRT_WAKE_LATE=1 +0.7, NXRT_KLOCK_SPIN +0.5.
+   =0 turns each off:
+   NXRT_WAKE_LATE (1)   a wake made under g_klock signals the woken thread after g_klock is released (plat_ps5.c pm_unlock
                         calls kernel_wake_flush), so it does not wake up into a lock its waker still holds. Before any wait
                         on g_klock (sleep_nl) the queue is flushed as before. Thread objects are never freed (th_destroy),
                         so a queued thread stays valid.
-   NXRT_WAIT_SPIN_US=N  a wait watches its own woken flag for up to N us (g_klock released) before it sleeps */
+   NXRT_WAIT_SPIN_US=N  (10) a wait watches its own woken flag for up to N us (g_klock released) before it sleeps */
 static int g_wake_late=-1; static i64 g_wait_spin_ns=-1;
 static void sync_env(void){
-  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); g_wake_late= e && *e=='1'; }
-  if(g_wait_spin_ns<0){ const char* e=getenv("NXRT_WAIT_SPIN_US"); i64 v= e? (i64)strtoll(e,NULL,10)*1000 : 0; g_wait_spin_ns= v>0 && v<=1000000? v : 0; } }
+  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); g_wake_late= !e || *e!='0'; }
+  if(g_wait_spin_ns<0){ const char* e=getenv("NXRT_WAIT_SPIN_US"); i64 v= e? (i64)strtoll(e,NULL,10)*1000 : 10000; g_wait_spin_ns= v>0 && v<=1000000? v : 0; } }
 enum { WQ_N = 64 };
 static __thread KThread* g_wq[WQ_N];
 static __thread int g_wqn;
