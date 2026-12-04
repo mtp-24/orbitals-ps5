@@ -36,7 +36,8 @@ def main():
     Path(a.o).write_text(''.join(s + '\n' for _, s in keep))
     if a.pgo_list:
         lst = [s for _, s in keep if s.startswith('F_')][:a.pgo_list]
-        Path(a.o + '.pgo-list').write_text('[clang]\n' + ''.join(f'fun:{s}\n' for s in lst))
+        # each lifted function F_x is a wrapper around its body F_x_b (runtime/cpu.h SWR_FN): both, or only the wrapper's entry counts
+        Path(a.o + '.pgo-list').write_text('[clang]\n' + ''.join(f'fun:{s}\nfun:{s}_b\n' for s in lst))
         print(f'{len(lst)} lifted functions for PS5_PGO_LIST: {a.o}.pgo-list')
     covered = sum(n for n, _ in keep)
     lifted = sum(1 for _, s in keep if s.startswith('F_'))
