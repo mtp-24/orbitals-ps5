@@ -2,7 +2,8 @@
 downloaded before the next start, and the console's Orbitals.ini and Orbitals.env put back as they were at the end (also after a failure).
 
   session.py NAME [--no-deploy] [--eboot PATH] [--ini KEY=VAL,KEY=VAL] [--fetch FILE,FILE] RUN [RUN ...]
-  RUN: LABEL or LABEL:KEY=VAL,KEY=VAL  (Orbitals.env lines for that run, beside the driver's own, as bench.py env writes them)
+  RUN: LABEL or LABEL:KEY=VAL,KEY=VAL  (Orbitals.env lines for that run, beside the driver's own, as bench.py env writes them);
+       LABEL@EBOOT[:...] runs that eboot (deployed when it is not the one on the console already), A-B-A-B across builds
 
   session.py acq --ini display_resolution=0,scene_resolution=0,ue_fps=60,profile=1 \\
       off:NXRT_VK_PARALLEL=1,NXRT_VK_SPLIT=1 on:NXRT_VK_PARALLEL=1,NXRT_VK_SPLIT=1,NXRT_NVN_LATE_NOW=1
@@ -48,7 +49,8 @@ def main():
     runs = []
     for r in a.runs:
         label, _, env = r.partition(':')
-        runs.append((label, [kv for kv in env.split(',') if kv]))
+        label, _, eboot = label.partition('@')
+        runs.append((label, [kv for kv in env.split(',') if kv], eboot or a.eboot))
     out = drive.ROOT / 'build/ps5/runs' / a.name
     c = drive.connect(a.console, True)
     before = out / 'console-before'; before.mkdir(parents=True, exist_ok=True)
@@ -61,13 +63,14 @@ def main():
     print(f'saved the console\'s Orbitals.ini ({len(saved["Orbitals.ini"])} bytes) and Orbitals.env in {before}', flush=True)
     try:
         if a.ini: bench.set_ini(c, [kv for kv in a.ini.split(',') if kv])
-        for i, (label, env) in enumerate(runs):
+        on_console = None if not a.no_deploy else a.eboot
+        for i, (label, env, eboot) in enumerate(runs):
             print(f'\n== {label}: env {env or "(the driver\'s lines only)"}', flush=True)
             c.write(f'{drive.DIR}/Orbitals.env', '\n'.join(bench.BASE + env) + '\n')
             fetch = [n for n in a.fetch.split(',') if n]
             for n in fetch: c.delete(f'{drive.DIR}/{n}')   # (the title is stopped: a run writes them anew)
             old = listing(c)
-            if i == 0 and not a.no_deploy: bench.deploy(c, a.eboot)
+            if eboot != on_console: bench.deploy(c, eboot); on_console = eboot
             else: restart(c)
             d = out / label; d.mkdir(parents=True, exist_ok=True)
             try:
