@@ -9,7 +9,7 @@ extern char g_exedir[1024];
 void logf_(int lvl, const char *fmt, ...);
 #define LOG(...) logf_(1, __VA_ARGS__)
 typedef struct { uint64_t t, th, a, b, c; uint32_t type; } tl_ev;
-enum { TL_CAP = 1 << 18 };
+enum { TL_CAP = 1 << 19 };   // 48 bytes each: 24 MB; the default ten 4 s windows take about 350,000
 volatile int g_tl_state;
 static tl_ev *g_ev; static _Atomic uint32_t g_n;
 static uint64_t g_t0, g_from, g_every, g_len, g_last;   // ns from the first poll
@@ -32,7 +32,7 @@ void nvn_tl_poll(void) {   // the translation thread, once per op: opens and clo
         g_t0 = now; g_from = (f ? strtoull(f, NULL, 10) : 100) * 1000000000ull; g_every = (v ? strtoull(v, NULL, 10) : 20) * 1000000000ull;
         g_len = (l ? strtoull(l, NULL, 10) : 4) * 1000000000ull; g_last = (n ? strtoull(n, NULL, 10) : 300) * 1000000000ull;
         if (!g_every) g_every = 1;
-        LOG("[nvn] timeline: %llu s windows every %llu s from %llu s to %llu s (NXRT_NVN_TIMELINE)", (unsigned long long)(g_len / 1000000000ull),
+        LOG("[nvn] timeline: %llu s windows every %llu s from %llu s to %llu s (NXRT_NVN_TIMELINE)\n", (unsigned long long)(g_len / 1000000000ull),
             (unsigned long long)(g_every / 1000000000ull), (unsigned long long)(g_from / 1000000000ull), (unsigned long long)(g_last / 1000000000ull));
         g_tl_state = 2;
     }
@@ -48,6 +48,6 @@ void nvn_tl_poll(void) {   // the translation thread, once per op: opens and clo
             fprintf(o, "%llu %u %llx %llx %llx %llx\n", (unsigned long long)(e->t - g_t0), ty, (unsigned long long)e->th, (unsigned long long)e->a, (unsigned long long)e->b, (unsigned long long)e->c); kept++; }
         fclose(o);
     }
-    LOG("[nvn] timeline: %u events written to %s%s", kept, p, o ? "" : " (could not open it)");
+    LOG("[nvn] timeline: %u events written to %s%s\n", kept, p, o ? "" : " (could not open it)");
     g_tl_state = 3;
 }
