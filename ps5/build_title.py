@@ -154,6 +154,15 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
     #                (longshot's title with counters for its whole game, +103 MB, did not load)
     #   PS5_PGO_USE=<.profdata>  builds the runtime and the lifted code with that profile (llvm@22's llvm-profdata merge)
     pgo, pgo_list, pgo_use = os.environ.get("PS5_PGO", ""), os.environ.get("PS5_PGO_LIST", ""), os.environ.get("PS5_PGO_USE", "")
+    # The default profile: ps5/pgo/orbitals.profdata (session pgo1c, 5 December: the 3,000 hottest lifted functions, gameplay
+    # with two players; pgo2: +1.2 fps moving, 47.3 to 48.5). Used unless PS5_PGO_USE names another or is "off", and never in
+    # a counting build. Lifted functions it does not cover, or that changed since, build as without it (clang skips a
+    # function whose shape no longer matches the profile); make a new one after the lifter changes (CONSOLE-PLAN-offline.md)
+    default_profile = Path(__file__).resolve().parent / "pgo" / "orbitals.profdata"
+    if pgo_use == "off" or pgo == "gen":
+        pgo_use = ""
+    elif not pgo_use and default_profile.exists():
+        pgo_use = str(default_profile)
     #   PS5_PGO_PARTS=rt,nvn,lift  which of them count (all by default). A counting runtime froze Orbitals at the title,
     #                every time, with or without the writer and with one translation thread (5 December)
     parts = set(os.environ.get("PS5_PGO_PARTS", "rt,nvn,lift").split(","))
