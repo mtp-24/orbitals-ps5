@@ -106,14 +106,25 @@ void plat_env_log(void){ if(g_env_seen[0]) LOG("environment from Orbitals.env: %
 void pm_init(PMutex* m){ pthread_mutex_init(&m->l,NULL); }
 
 extern PMutex g_klock;
+/* NXRT_KLOCK_SPIN=N (0, off, by default): the guest kernel's lock is tried N times (a pause between) before it blocks, as
+   recompia's and longshot's locks spin before their system call. Read once, after Orbitals.env (the first pm_lock of it
+   comes after: main.c reads the file first) */
+static int g_klock_spin=-1;
 void pm_lock(PMutex* m){
-  if(!g_cnt_on || m!=&g_klock){ pthread_mutex_lock(&m->l); return; }
-  CNT_ADD(klock,1);
+  if(m!=&g_klock){ pthread_mutex_lock(&m->l); return; }
+  if(g_cnt_on) CNT_ADD(klock,1);
   if(!pthread_mutex_trylock(&m->l)) return;
-  u64 t0=plat_ns(); pthread_mutex_lock(&m->l);
-  CNT_ADD(klock_busy,1); CNT_ADD(klock_busy_ns,plat_ns()-t0); }
+  int spin=__atomic_load_n(&g_klock_spin,__ATOMIC_RELAXED);
+  if(spin<0){ const char* e=getenv("NXRT_KLOCK_SPIN"); spin= e? atoi(e) : 0; if(spin<0 || spin>100000) spin=0; __atomic_store_n(&g_klock_spin,spin,__ATOMIC_RELAXED); }
+  u64 t0= g_cnt_on? plat_ns() : 0;
+  int got=0;
+  for(int i=0;i<spin && !got;i++){ __builtin_ia32_pause(); got= !pthread_mutex_trylock(&m->l); }
+  if(!got) pthread_mutex_lock(&m->l);
+  if(g_cnt_on){ u64 d=plat_ns()-t0; CNT_ADD(klock_busy,1); CNT_ADD(klock_busy_ns,d);
+    KThread* k=kthread_cur(); if(k && k->is_main){ CNT_ADD(klock_busy_m,1); CNT_ADD(klock_busy_ns_m,d); } } }
 
-void pm_unlock(PMutex* m){ pthread_mutex_unlock(&m->l); }
+void kernel_wake_flush(void);
+void pm_unlock(PMutex* m){ pthread_mutex_unlock(&m->l); if(m==&g_klock) kernel_wake_flush(); }   /* NXRT_WAKE_LATE's wakes */
 
 void pc_init(PCond* c){
   pthread_condattr_t a; pthread_condattr_init(&a);

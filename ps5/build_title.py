@@ -36,7 +36,8 @@ RT = ROOT / "runtime"
 NVN = RT / "nvn"
 # the runtime's sources on the console: plat.c's place is plat_ps5.c; no GL, no SDL, no optional codecs yet
 RT_SOURCES = [("plat_ps5" if s == "plat" else s) for s in RUNTIME_SRC] + [
-    "gpu_nogl", "shader_proc", "backend_ps5", "input_script", "prof_ps5", *(["tls_count_ps5"] if os.environ.get("SWR_TLS_COUNT") else []), "entry", "host1x", "edenvk_stub"]
+    "gpu_nogl", "shader_proc", "backend_ps5", "input_script", "prof_ps5", *(["tls_count_ps5"] if os.environ.get("SWR_TLS_COUNT") else []),
+    *(["pgo_ps5"] if os.environ.get("PS5_PGO") == "gen" else []), "entry", "host1x", "edenvk_stub"]
 ATTRIBUTE3 = 0x40 | 0x40000   # param.json: may ask for 119.88 Hz, declares VRR (title_setup)
 NVN_SKIP = {"vk_window.c", "vk_window_hwnd.c", "vk_window_x11.c"}   # the other systems' windows (host/vk_window_ps5.c)
 COMMON = ["-march=znver2", "-fPIC", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
@@ -147,6 +148,25 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
     # an A/B on the console
     lift = ["-std=gnu17", *COMMON, *shlex.split(os.environ.get("PS5_LIFT_OPT", "-O2")), "-fwrapv", "-w", f"-I{RT}", "-foptimize-sibling-calls",
             "-fno-semantic-interposition", "-fvisibility=hidden", "-Dswr_interp_entry=swr_module_interp_entry"]
+    # Profile-guided builds (runtime/pgo_ps5.c; the counters come off the console with NXRT_PGO):
+    #   PS5_PGO=gen  counts the runtime (rt, NVN), and with PS5_PGO_LIST=<file> the lifted functions it names
+    #                (clang -fprofile-list: "fun:F_..." lines, ps5/order_file.py --pgo-list): never every lifted function
+    #                (longshot's title with counters for its whole game, +103 MB, did not load)
+    #   PS5_PGO_USE=<.profdata>  builds the runtime and the lifted code with that profile (llvm@22's llvm-profdata merge)
+    pgo, pgo_list, pgo_use = os.environ.get("PS5_PGO", ""), os.environ.get("PS5_PGO_LIST", ""), os.environ.get("PS5_PGO_USE", "")
+    if pgo == "gen":
+        for f in (rt, nvn_c, nvn_cxx):
+            f.append("-fprofile-instr-generate")
+        if pgo_list:
+            lift += ["-fprofile-instr-generate", f"-fprofile-list={Path(pgo_list).resolve()}"]
+        print(f"PGO: counting the runtime{' and the lifted functions in ' + pgo_list if pgo_list else ''}")
+    elif pgo:
+        raise SystemExit(f"PS5_PGO={pgo}: only gen (PS5_PGO_USE=<file> builds with a profile)")
+    if pgo_use:
+        use = f"-fprofile-instr-use={Path(pgo_use).resolve()}"
+        for f in (rt, nvn_c, nvn_cxx, lift):
+            f.append(use)
+        print(f"PGO: building with {pgo_use}")
     ninja = []
     for name, compiler, flags in (("rt", "prospero-clang", rt), ("nvn_c", "prospero-clang", nvn_c),
                                   ("nvn_cxx", "prospero-clang++", nvn_cxx), ("astc", "prospero-clang++", astc),
@@ -226,6 +246,8 @@ def link(sdk: Path, aggregate: Path, env: dict[str, str]) -> Path | None:
         script.write_text(text.replace('-e _start -o "$work/link/llvm-pie.elf"', hook))
     order = os.environ.get("PS5_ORDER", "")
     extra = f"--symbol-ordering-file={Path(order).resolve()} --no-warn-symbol-ordering" if order else ""
+    if os.environ.get("PS5_PGO") == "gen":   # clang asks for compiler-rt's profile library, which runtime/pgo_ps5.c stands in for
+        extra += " --no-dependent-libraries"
     if order:
         print(f"symbol order: {order}")
     # LC_ALL=C: link-title.sh hands the linker the SDK's stubs as a "*.so" glob, and the first stub that defines a

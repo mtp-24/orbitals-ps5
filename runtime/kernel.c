@@ -82,10 +82,33 @@ static void waiter_add(KObj* o, KThread* t){
 static void waiter_del(KObj* o, KThread* t){
   for(int i=0;i<o->nwait;i++) if(o->waiters[i]==t){ o->waiters[i]=o->waiters[--o->nwait]; return; } }
 
-static void wake(KThread* t, int result){ t->woken=1; t->wait_result=result; if(g_cnt_on) t->wake_ns=plat_ns(); pc_signal(&t->cv); }
+/* Guest kernel sync switches (borrowed from recompia's kernel_sync and os_posix_sync; all off by default, read once after
+   Orbitals.env, the first time a wait or a wake needs them):
+   NXRT_WAKE_LATE=1     a wake made under g_klock signals the woken thread after g_klock is released (plat_ps5.c pm_unlock
+                        calls kernel_wake_flush), so it does not wake up into a lock its waker still holds. Before any wait
+                        on g_klock (sleep_nl) the queue is flushed as before. Thread objects are never freed (th_destroy),
+                        so a queued thread stays valid.
+   NXRT_WAIT_SPIN_US=N  a wait watches its own woken flag for up to N us (g_klock released) before it sleeps */
+static int g_wake_late=-1; static i64 g_wait_spin_ns=-1;
+static void sync_env(void){
+  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); g_wake_late= e && *e=='1'; }
+  if(g_wait_spin_ns<0){ const char* e=getenv("NXRT_WAIT_SPIN_US"); i64 v= e? (i64)strtoll(e,NULL,10)*1000 : 0; g_wait_spin_ns= v>0 && v<=1000000? v : 0; } }
+enum { WQ_N = 64 };
+static __thread KThread* g_wq[WQ_N];
+static __thread int g_wqn;
+void kernel_wake_flush(void){   /* (also from pm_unlock(&g_klock), after the release) */
+  while(g_wqn>0){ KThread* t=g_wq[--g_wqn]; pc_signal(&t->cv); } }
+
+static void wake(KThread* t, int result){
+  t->wait_result=result; if(g_cnt_on) t->wake_ns=plat_ns();
+  __atomic_store_n(&t->woken,1,__ATOMIC_RELEASE);   /* (NXRT_WAIT_SPIN_US reads it without g_klock) */
+  if(g_wake_late<0) sync_env();
+  if(g_wake_late && g_wqn<WQ_N){ g_wq[g_wqn++]=t; return; }
+  pc_signal(&t->cv); }
 
 static int woke_nl(KThread* t){   /* NXRT_COUNT: a blocked wait ended by a wake: its wake-to-run time */
-  if(g_cnt_on){ u64 d=plat_ns()-t->wake_ns; CNT_ADD(woken,1); CNT_ADD(wake_ns,d); CNT_ADD(wake_bin[cnt_lat_bin(d)],1); }
+  if(g_cnt_on){ u64 d=plat_ns()-t->wake_ns; CNT_ADD(woken,1); CNT_ADD(wake_ns,d); CNT_ADD(wake_bin[cnt_lat_bin(d)],1);
+    if(t->is_main){ CNT_ADD(woken_m,1); CNT_ADD(wake_ns_m,d); } }
   return 1; }
 
 static void kobj_signal_nl(KObj* o){ for(int i=0;i<o->nwait;i++) wake(o->waiters[i],0); }
@@ -96,6 +119,16 @@ void kobj_signal(KObj* o){ pm_lock(&g_klock); kobj_signal_nl(o); pm_unlock(&g_kl
 static int sleep_nl(KThread* t, i64 timeout){
   int blocked=!t->woken && timeout!=0;
   if(g_cnt_on && blocked) CNT_ADD(waits,1);   /* (one that times out counts too) */
+  if(blocked){
+    if(g_wait_spin_ns<0) sync_env();
+    kernel_wake_flush();   /* the wakes this thread made in this hold: pc_wait releases g_klock without pm_unlock */
+    if(g_wait_spin_ns){   /* watch the flag with g_klock released (as pc_wait releases it), then go on as before */
+      u64 now=plat_ns(), stop=now+(u64)g_wait_spin_ns;
+      if(timeout>0 && now+(u64)timeout<stop) stop=now+(u64)timeout;
+      pm_unlock(&g_klock);
+      while(!__atomic_load_n(&t->woken,__ATOMIC_ACQUIRE) && plat_ns()<stop) __builtin_ia32_pause();
+      pm_lock(&g_klock);
+      if(timeout>0){ u64 spent=plat_ns()-now; timeout= spent>=(u64)timeout? 0 : timeout-(i64)spent; } } }
   if(timeout<0){ while(!t->woken) pc_wait(&t->cv,&g_klock,-1); return blocked? woke_nl(t) : 1; }
   u64 end=plat_ns()+(u64)timeout;
   while(!t->woken){ u64 now=plat_ns(); if(now>=end) return 0; pc_wait(&t->cv,&g_klock,(i64)(end-now)); }

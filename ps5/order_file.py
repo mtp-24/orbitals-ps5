@@ -16,6 +16,8 @@ def main():
     ap.add_argument('symbols'); ap.add_argument('hotpc', nargs='+')
     ap.add_argument('-o', default=str(Path(__file__).resolve().parent.parent / 'build/ps5/order.txt'))
     ap.add_argument('--min', type=int, default=1)
+    ap.add_argument('--pgo-list', type=int, default=0, metavar='N',
+                    help='also write <o>.pgo-list: the first N lifted functions as clang -fprofile-list lines (PS5_PGO_LIST)')
     a = ap.parse_args()
     addrs, names = [], []
     for line in open(a.symbols):
@@ -32,6 +34,10 @@ def main():
     keep = [(n, s) for s, n in hits.items() if n >= a.min]
     keep.sort(key=lambda t: (-t[0], t[1]))
     Path(a.o).write_text(''.join(s + '\n' for _, s in keep))
+    if a.pgo_list:
+        lst = [s for _, s in keep if s.startswith('F_')][:a.pgo_list]
+        Path(a.o + '.pgo-list').write_text('[clang]\n' + ''.join(f'fun:{s}\n' for s in lst))
+        print(f'{len(lst)} lifted functions for PS5_PGO_LIST: {a.o}.pgo-list')
     covered = sum(n for n, _ in keep)
     lifted = sum(1 for _, s in keep if s.startswith('F_'))
     print(f'{len(keep)} functions ({lifted} lifted) hold {covered} of {total} samples ({missed} outside any symbol); {a.o}')

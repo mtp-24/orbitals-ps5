@@ -63,6 +63,8 @@ static void cnt_report(FILE* f, unsigned long long frames){
   static const char* sb[CNT_SLEEP_BINS]={"<50us","<200us","<1ms","<5ms","<20ms",">=20ms"};
   fprintf(f,"  host sleeps (asked / got, average us; count a frame):\n");
   for(int i=0;i<CNT_SLEEP_BINS;i++) if(c.sleep_n[i]) fprintf(f,"    %-7s %.1f a frame, asked %.0f us, got %.0f us\n",sb[i],c.sleep_n[i]/fr,c.sleep_req[i]/1e3/c.sleep_n[i],c.sleep_got[i]/1e3/c.sleep_n[i]);
+  fprintf(f,"  of these, the main thread: lock found held %.1f, waited %.3f ms; woken %.1f, wake to running %.3f ms\n",
+          c.klock_busy_m/fr,c.klock_busy_ns_m/fr/1e6,c.woken_m/fr,c.wake_ns_m/fr/1e6);
   fprintf(f,"  GPU waits: %.1f a frame, %.3f ms; of 1.5 ms or more %.2f a frame, %.3f ms\n",c.gpuw_n/fr,c.gpuw_ns/fr/1e6,c.gpuw_long/fr,c.gpuw_long_ns/fr/1e6); }
 /* the focus thread: a host thread of the runtime the profile follows on its own (the NVN translation thread registers itself:
    hle_nvn.c aq_main), with its runtime offsets apart */

@@ -588,7 +588,9 @@ static void split_path(const char* argv0){
   /* the title's own folder (/app0) is read-only: its settings, Orbitals_data/ (exefs, romfs, saves), hints, logs and
      caches live in one folder of the console's writable /data */
   (void)argv0; strcpy(g_exedir,"/data/orbitals/"); strcpy(g_exename,"Orbitals"); plat_mkdir("/data/orbitals");
-  { extern void plat_env_file(const char*); plat_env_file("/data/orbitals/Orbitals.env"); } return;
+  { extern void plat_env_file(const char*); plat_env_file("/data/orbitals/Orbitals.env"); }
+  { extern void pgo_start(void) __attribute__((weak)); if(pgo_start) pgo_start(); }   /* PS5_PGO=gen builds: NXRT_PGO's writer */
+  return;
 #endif
   char p[1024]; strncpy(p,argv0?argv0:"",1023); p[1023]=0;
   char* s1=strrchr(p,'/'), *s2=strrchr(p,'\\'), *s=s1>s2? s1 : s2;

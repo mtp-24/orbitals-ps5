@@ -10,6 +10,7 @@ typedef struct {
   uint64_t waits, woken, wake_ns, wake_bin[CNT_LAT_BINS]; /* guest waits that blocked; woken ones, their wake-to-run time */
   uint64_t sleep_n[CNT_SLEEP_BINS], sleep_req[CNT_SLEEP_BINS], sleep_got[CNT_SLEEP_BINS];
   uint64_t gpuw_n, gpuw_ns, gpuw_long, gpuw_long_ns;      /* vkWaitSemaphores/vkWaitForFences; those of 1.5 ms or more */
+  uint64_t klock_busy_m, klock_busy_ns_m, woken_m, wake_ns_m;   /* the game's main thread's share of the above */
 } Cnt;
 extern Cnt g_cnt;
 #define CNT_ADD(f, v) __atomic_fetch_add(&g_cnt.f, (uint64_t)(v), __ATOMIC_RELAXED)
