@@ -16,6 +16,25 @@ VKF_HIDDEN PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 #undef VKF_DEF
 
 #ifdef __PS5__
+#include "../../cnt_ps5.h"
+unsigned long long plat_ns(void);
+static PFN_vkWaitSemaphores g_real_wait_sem;
+static PFN_vkWaitForFences g_real_wait_fences;
+static void cnt_gpu_wait(unsigned long long t0) {
+    unsigned long long d = plat_ns() - t0;
+    CNT_ADD(gpuw_n, 1); CNT_ADD(gpuw_ns, d);
+    if (d >= 1500000) { CNT_ADD(gpuw_long, 1); CNT_ADD(gpuw_long_ns, d); }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL cnt_wait_sem(VkDevice d, const VkSemaphoreWaitInfo* w, uint64_t timeout) {
+    unsigned long long t0 = plat_ns(); VkResult r = g_real_wait_sem(d, w, timeout);
+    if (timeout) cnt_gpu_wait(t0);   /* a poll (timeout 0) is not a wait */
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL cnt_wait_fences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t timeout) {
+    unsigned long long t0 = plat_ns(); VkResult r = g_real_wait_fences(d, n, f, all, timeout);
+    if (timeout) cnt_gpu_wait(t0);
+    return r;
+}
 /* RADV is linked into the title; its loader-interface entry point (PS5_VulkanTemplate ps5/src/main.cpp) */
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *name);
 #else
@@ -62,5 +81,11 @@ int vkf_load_device(VkDevice dev) {
 #define O(n) n = (PFN_##n)vkGetDeviceProcAddr(dev, #n);
     VKF_DEVICE_OPT(O)
 #undef O
+#ifdef __PS5__
+    if (g_cnt_on && vkWaitSemaphores && vkWaitForFences) {   /* NXRT_COUNT: GPU waits timed (the driver sleeps 1 ms at a time past 1.5 ms) */
+        g_real_wait_sem = vkWaitSemaphores; vkWaitSemaphores = cnt_wait_sem;
+        g_real_wait_fences = vkWaitForFences; vkWaitForFences = cnt_wait_fences;
+    }
+#endif
     return missing ? -1 : 0;
 }

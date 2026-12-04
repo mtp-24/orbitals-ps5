@@ -4,6 +4,7 @@
 
    Replaces plat.c when building for PS5. The build script selects one. */
 #define _GNU_SOURCE
+#include "cnt_ps5.h"
 #include "rt.h"
 #include <time.h>
 #include <sys/mman.h>
@@ -101,7 +102,13 @@ void plat_env_log(void){ if(g_env_seen[0]) LOG("environment from Orbitals.env: %
 
 void pm_init(PMutex* m){ pthread_mutex_init(&m->l,NULL); }
 
-void pm_lock(PMutex* m){ pthread_mutex_lock(&m->l); }
+extern PMutex g_klock;
+void pm_lock(PMutex* m){
+  if(!g_cnt_on || m!=&g_klock){ pthread_mutex_lock(&m->l); return; }
+  CNT_ADD(klock,1);
+  if(!pthread_mutex_trylock(&m->l)) return;
+  u64 t0=plat_ns(); pthread_mutex_lock(&m->l);
+  CNT_ADD(klock_busy,1); CNT_ADD(klock_busy_ns,plat_ns()-t0); }
 
 void pm_unlock(PMutex* m){ pthread_mutex_unlock(&m->l); }
 
@@ -259,7 +266,9 @@ void plat_thread_exit(void){ ps5_pthread_exit(NULL); }
 void plat_sleep_ns(i64 ns){
   if(ns<=0){ sched_yield(); return; }
   struct timespec ts={ns/1000000000,ns%1000000000};
+  u64 t0= g_cnt_on? plat_ns() : 0;
   while(nanosleep(&ts,&ts)==-1 && errno==EINTR);
+  if(t0){ int b=cnt_sleep_bin(ns); CNT_ADD(sleep_n[b],1); CNT_ADD(sleep_req[b],ns); CNT_ADD(sleep_got[b],plat_ns()-t0); }
 }
 
 void plat_yield(void){ sched_yield(); }
@@ -508,7 +517,9 @@ typedef struct { pthread_t t; u64 stack_lo, stack_top; } HostThread;   /* its st
    check turns it away), and it answers in that number's slot: a late answer to a request that timed out (its post left on the
    semaphore) is neither taken for the next thread's nor written over it */
 static volatile u64 g_samp_lo, g_samp_top, g_samp_req; static pthread_t g_samp_target;
-static struct { volatile u64 pc, caller, req; } g_samp_res[8];
+static struct { volatile u64 pc, caller, req; volatile int cpu; } g_samp_res[8];
+int32_t sceKernelGetCurrentCpu(void);
+int plat_last_sample_cpu=-1;
 static sem_t g_samp_sem;
 extern char __ehdr_start[];   /* lld: the title's image; its code ends before its data (g_samp_res) */
 static int g_samp_init;
@@ -538,7 +549,7 @@ static void samp_handler(int s, siginfo_t* si, void* uc){
 #else
   (void)uc; (void)slo; (void)top;
 #endif
-  g_samp_res[r&7].pc=pc; g_samp_res[r&7].caller=caller;
+  g_samp_res[r&7].pc=pc; g_samp_res[r&7].caller=caller; g_samp_res[r&7].cpu= g_cnt_on? sceKernelGetCurrentCpu() : -1;
   __atomic_store_n(&g_samp_res[r&7].req,r,__ATOMIC_RELEASE);
   sem_post(&g_samp_sem);
 }
@@ -577,7 +588,7 @@ int plat_thread_pc_caller(void* hv, u64* pc, u64* caller){
     ts.tv_nsec+=50000000;
     if(ts.tv_nsec>=1000000000){ ts.tv_sec++; ts.tv_nsec-=1000000000; }
     while(!sem_timedwait(&g_samp_sem,&ts))   /* posts of earlier, timed-out requests are drained */
-      if(__atomic_load_n(&g_samp_res[req&7].req,__ATOMIC_ACQUIRE)==req){ *pc=g_samp_res[req&7].pc; *caller=g_samp_res[req&7].caller; ok= *pc!=0; break; }
+      if(__atomic_load_n(&g_samp_res[req&7].req,__ATOMIC_ACQUIRE)==req){ *pc=g_samp_res[req&7].pc; *caller=g_samp_res[req&7].caller; plat_last_sample_cpu=g_samp_res[req&7].cpu; ok= *pc!=0; break; }
   }
   pthread_mutex_unlock(&g_samp_lk);
   return ok;

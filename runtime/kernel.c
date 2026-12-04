@@ -3,6 +3,7 @@
    Forks and derived works have to keep the credit to SwitchRecomp by MZ Labs and the startup screen. */
 /* HLE kernel: handles, objects, guest threads (1:1 with host threads), sync (events, mutex/condvar, address
    arbiter) and the SVCs games really call */
+#include "cnt_ps5.h"
 #include "rt.h"
 
 PMutex g_klock;
@@ -81,7 +82,11 @@ static void waiter_add(KObj* o, KThread* t){
 static void waiter_del(KObj* o, KThread* t){
   for(int i=0;i<o->nwait;i++) if(o->waiters[i]==t){ o->waiters[i]=o->waiters[--o->nwait]; return; } }
 
-static void wake(KThread* t, int result){ t->woken=1; t->wait_result=result; pc_signal(&t->cv); }
+static void wake(KThread* t, int result){ t->woken=1; t->wait_result=result; if(g_cnt_on) t->wake_ns=plat_ns(); pc_signal(&t->cv); }
+
+static int woke_nl(KThread* t){   /* NXRT_COUNT: a blocked wait ended by a wake: its wake-to-run time */
+  if(g_cnt_on){ u64 d=plat_ns()-t->wake_ns; CNT_ADD(woken,1); CNT_ADD(wake_ns,d); CNT_ADD(wake_bin[cnt_lat_bin(d)],1); }
+  return 1; }
 
 static void kobj_signal_nl(KObj* o){ for(int i=0;i<o->nwait;i++) wake(o->waiters[i],0); }
 
@@ -89,10 +94,12 @@ void kobj_signal(KObj* o){ pm_lock(&g_klock); kobj_signal_nl(o); pm_unlock(&g_kl
 
 /* call with the lock held. 1 = woken, 0 = timeout */
 static int sleep_nl(KThread* t, i64 timeout){
-  if(timeout<0){ while(!t->woken) pc_wait(&t->cv,&g_klock,-1); return 1; }
+  if(g_cnt_on && !t->woken) CNT_ADD(waits,1);
+  int blocked=!t->woken;
+  if(timeout<0){ while(!t->woken) pc_wait(&t->cv,&g_klock,-1); return blocked? woke_nl(t) : 1; }
   u64 end=plat_ns()+(u64)timeout;
   while(!t->woken){ u64 now=plat_ns(); if(now>=end) return 0; pc_wait(&t->cv,&g_klock,(i64)(end-now)); }
-  return 1; }
+  return blocked? woke_nl(t) : 1; }
 
 /* ============================================================ events */
 static int ev_sig(KObj* o){ return ((KEvent*)o)->signaled; }

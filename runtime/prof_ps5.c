@@ -6,6 +6,7 @@
    other counts by module (mostly the system's waits). dladdr names nothing in the title, so the title is bounded by its
    image (__ehdr_start) and its data. One window of counters per 10 s, written to <exe dir>/profile-<seconds>.txt, so a test takes
    the windows of its scene. */
+#include "cnt_ps5.h"
 #include "rt.h"
 #include <dlfcn.h>
 #include <pthread.h>
@@ -29,11 +30,29 @@ typedef struct {
   u32 ticks, running, game, runtime, wait, other;
   Bucket fn[64];   /* this thread's hottest game functions (a small table: its top few matter) */
   Bucket rt[256];  /* its runtime samples by 64-byte bucket (many small ones: prof_symbols.py sums them by function) */
+  u32 cpu[16];     /* NXRT_COUNT: its running samples by the CPU they ran on */
   u32 blocked; Bucket blk[64];   /* its blocked ticks by what it waits in: wait kind << 56 | svc << 48 | the game's return address */
 } ThreadCount;
 
 static ThreadCount g_tc[THREADS];
 void (*prof_tls_report)(FILE*, unsigned long long);   /* set by tls_count_ps5.c in a measurement build */
+int g_cnt_on; Cnt g_cnt;
+__attribute__((constructor)) static void cnt_init(void){ const char* e=getenv("NXRT_COUNT"); g_cnt_on= e && *e=='1'; }
+static void cpus(FILE* f, const u32* c){ u32 n=0; for(int i=0;i<16;i++) n+=c[i]; if(!n) return;
+  fprintf(f,"      on CPUs:"); for(int i=0;i<16;i++) if(c[i]) fprintf(f," %d:%.0f%%",i,100.0*c[i]/n); fprintf(f,"\n"); }
+static void cnt_report(FILE* f, unsigned long long frames){
+  Cnt c; memcpy(&c,&g_cnt,sizeof c); memset(&g_cnt,0,sizeof g_cnt);   /* (a count racing the reset can be lost: fine for these) */
+  double fr= frames? (double)frames : 1;
+  fprintf(f,"\ncounters (NXRT_COUNT), a frame over %llu frames:\n",frames);
+  fprintf(f,"  guest kernel lock: taken %.0f, found held %.1f, waited %.3f ms\n",c.klock/fr,c.klock_busy/fr,c.klock_busy_ns/fr/1e6);
+  fprintf(f,"  guest waits that blocked %.1f; woken %.1f, wake to running %.3f ms in all (%.1f us each)\n    wake to running:",
+          c.waits/fr,c.woken/fr,c.wake_ns/fr/1e6,c.woken? c.wake_ns/1e3/c.woken : 0.0);
+  static const char* lb[CNT_LAT_BINS]={"<10us","<25us","<50us","<100us","<250us","<1ms",">=1ms"};
+  for(int i=0;i<CNT_LAT_BINS;i++) fprintf(f," %s %.1f",lb[i],c.wake_bin[i]/fr); fprintf(f,"\n");
+  static const char* sb[CNT_SLEEP_BINS]={"<50us","<200us","<1ms","<5ms","<20ms",">=20ms"};
+  fprintf(f,"  host sleeps (asked / got, average us; count a frame):\n");
+  for(int i=0;i<CNT_SLEEP_BINS;i++) if(c.sleep_n[i]) fprintf(f,"    %-7s %.1f a frame, asked %.0f us, got %.0f us\n",sb[i],c.sleep_n[i]/fr,c.sleep_req[i]/1e3/c.sleep_n[i],c.sleep_got[i]/1e3/c.sleep_n[i]);
+  fprintf(f,"  GPU waits: %.1f a frame, %.3f ms; of 1.5 ms or more %.2f a frame, %.3f ms\n",c.gpuw_n/fr,c.gpuw_ns/fr/1e6,c.gpuw_long/fr,c.gpuw_long_ns/fr/1e6); }
 /* the focus thread: a host thread of the runtime the profile follows on its own (the NVN translation thread registers itself:
    hle_nvn.c aq_main), with its runtime offsets apart */
 static void* g_focus; static ThreadCount g_ftc; static Bucket g_foff[OFFS], g_fwait[OFFS];   /* g_fwait: its waits by runtime caller */
@@ -116,8 +135,10 @@ static void write_window(u64 seconds){
   for(int i=0;i<THREADS;i++){ ThreadCount* t=&g_tc[i]; if(!t->ticks || !t->running) continue;
     u32 pcs=t->game+t->runtime+t->wait+t->other;
     fprintf(f,"  thread %3llu %-24s running %3.0f%%   game %3.0f%%  runtime %3.0f%%  waits %3.0f%%  other %3.0f%%\n",(unsigned long long)t->id,t->name,
-            100.0*t->running/t->ticks,100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1)); }
+            100.0*t->running/t->ticks,100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1));
+    if(g_cnt_on) cpus(f,t->cpu); }
   if(g_focus){ ThreadCount* t=&g_ftc; u32 pcs=t->game+t->runtime+t->wait+t->other;
+    if(g_cnt_on) cpus(f,t->cpu);
     fprintf(f,"  focus thread                       samples %5u   game %3.0f%%  runtime %3.0f%%  waits %3.0f%%  other %3.0f%%\n",pcs,
             100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1));
     fprintf(f,"\nfocus thread's runtime (offset + 1, %% of its samples):\n"); top_cut(f,g_foff,OFFS,pcs,600,10000,"  %6.2f%%  +%llx\n");   /* down to 0.01 %: its time is spread over many 64-byte buckets, and prof_symbols.py sums them by function */
@@ -127,7 +148,7 @@ static void write_window(u64 seconds){
     fprintf(f,"\nfocus thread's waits by runtime caller (return address + 1, %% of its samples):\n"); top(f,g_fwait,OFFS,pcs,30,"  %6.2f%%  +%llx\n"); }
   fprintf(f,"\ngame functions (guest address, %% of all pc samples):\n"); top(f,g_fn,FUNCS,g_samples,40,"  %6.2f%%  %llx\n");
   fprintf(f,"\nruntime (offset in the title + 1, 64-byte buckets, %% of all pc samples):\n"); top(f,g_off,OFFS,g_samples,40,"  %6.2f%%  +%llx\n");
-  { extern int g_frames; static int last; if(prof_tls_report) prof_tls_report(f,(unsigned long long)(g_frames-last)); last=g_frames; }
+  { extern int g_frames; static int last; if(prof_tls_report) prof_tls_report(f,(unsigned long long)(g_frames-last)); if(g_cnt_on) cnt_report(f,(unsigned long long)(g_frames-last)); last=g_frames; }
   fprintf(f,"\nother libraries:\n"); for(int i=0;i<g_nlib;i++) fprintf(f,"  %6.2f%%  %s\n",100.0*g_lib[i].n/(g_samples? g_samples : 1),g_lib[i].name);
   fprintf(f,"\nbusiest threads' game functions:\n");
   for(int i=0;i<THREADS;i++){ ThreadCount* t=&g_tc[i]; if(!t->ticks || t->running*2<t->ticks) continue;
@@ -160,8 +181,9 @@ static void* prof_thread(void* arg){
       if(t->wait_kind){ u32 svc=t->svc_now; u64 lr=t->svc_lr; tc->blocked++;
         count(tc->blk,64,((u64)(t->wait_kind&0xFF)<<56)|((u64)(svc&0xFF)<<48)|(lr&0xFFFFFFFFFFFFull)); continue; }
       tc->running++;
-      u64 pc; if(kernel_thread_pc(t,&pc)) note(tc,pc); }
+      u64 pc; if(kernel_thread_pc(t,&pc)){ note(tc,pc); if(g_cnt_on && plat_last_sample_cpu>=0 && plat_last_sample_cpu<16) tc->cpu[plat_last_sample_cpu]++; } }
     if(g_focus){ u64 pc, caller=0; if(plat_thread_pc_caller(g_focus,&pc,&caller)){ u32 r0=g_ftc.runtime, w0=g_ftc.wait; note(&g_ftc,pc);
+        if(g_cnt_on && plat_last_sample_cpu>=0 && plat_last_sample_cpu<16) g_ftc.cpu[plat_last_sample_cpu]++;
         if(g_ftc.runtime!=r0) count(g_foff,OFFS,((pc-(u64)(uintptr_t)__ehdr_start)&~63ull)+1);
         else if(g_ftc.wait!=w0 && caller) count(g_fwait,OFFS,((caller-(u64)(uintptr_t)__ehdr_start)&~15ull)+1); } }
     u64 now=plat_ns();
@@ -183,6 +205,8 @@ void plat_prof_start(int boot){
   { u64 e=(u64)(uintptr_t)swr_lifted_end;   /* the marker behind the last lifted function; elsewhere (another link order), the old 1 MB */
     g_end= e>g_hi && e-g_hi<0x100000? e : g_hi+0x100000; }
   kfn_init();
+  if(g_cnt_on){ extern int scePthreadGetaffinity(pthread_t, unsigned long long*); unsigned long long m=0;
+    int r=scePthreadGetaffinity(pthread_self(),&m); fprintf(stderr,"counters on (NXRT_COUNT): this thread's CPU mask %#llx (%d)\n",m,r); }
   pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a,256*1024);
   if(pthread_create(&t,&a,prof_thread,NULL)==0) pthread_detach(t);
   pthread_attr_destroy(&a); }
