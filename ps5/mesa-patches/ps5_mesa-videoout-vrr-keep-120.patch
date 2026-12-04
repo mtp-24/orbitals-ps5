@@ -1,0 +1,31 @@
+--- a/src/vulkan/wsi/wsi_common_videoout.c	2026-12-04 15:31:47
++++ b/src/vulkan/wsi/wsi_common_videoout.c	2026-12-04 15:31:47
+@@ -73,6 +73,13 @@
+ /* A period above this after the high-frame-rate mode was taken: the display
+  * went on refreshing at 60 Hz, as a tester's did (PS5_Vulkan, R31). */
+ #define VIDEOOUT_HIGH_REFRESH_LIMIT_NS UINT64_C(12500000)
++/* A fixed 59.94 Hz refresh (16.683 ms) within 5 %: only that falls back. A VRR
++ * output idles at its lowest rate while nothing flips: with the console's VRR
++ * on, the system turned the 119.88 Hz request into VRR 119.88 Hz and a vblank
++ * came every 20.873 ms before the first flip (old PS5, recompia-ps5, 2026-11-30);
++ * the check took that for a 60 Hz display and the title ran at 59.94 Hz. */
++#define VIDEOOUT_SIXTY_HZ_MIN_NS UINT64_C(15850000)
++#define VIDEOOUT_SIXTY_HZ_MAX_NS UINT64_C(17520000)
+ #define VIDEOOUT_PERIOD_INTERVALS 6
+ /* param.json's attribute3 bit for 120 Hz output. PS5_Vulkan R31/R92 declared it with 0x80000
+  * (a 120 Hz mode that requires VRR), which turns the system's VRR off; retail titles with VRR
+@@ -390,7 +397,13 @@
+       if (out->high_frame_rate) {
+          /* A period of 0 is a failed wait: never taken for 119.88 Hz */
+          const uint64_t period = videoout_vblank_period_ns(out->handle);
+-         if (period == 0 || period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS) {
++         const bool sixty = period >= VIDEOOUT_SIXTY_HZ_MIN_NS && period <= VIDEOOUT_SIXTY_HZ_MAX_NS;
++         if (period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS && !sixty)
++            fprintf(stderr,
++                    "wsi/videoout: 119.88 Hz accepted; a vblank comes every %.3f ms before any flip, not a 60 Hz "
++                    "refresh (a VRR display at its lowest rate): 119.88 Hz kept\n",
++                    (double)period / 1e6);
++         if (period == 0 || (period > VIDEOOUT_HIGH_REFRESH_LIMIT_NS && sixty)) {
+             sceVideoOutConfigureOutput(out->handle, PS5_VIDEO_OUT_MODE_RESTORE, NULL, NULL, NULL);
+             out->high_frame_rate = false;
+             if (period == 0)

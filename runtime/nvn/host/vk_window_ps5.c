@@ -2,29 +2,44 @@
    Licensed under the GNU Affero General Public License v3.0, see LICENSE.txt and NOTICE.txt.
    Forks and derived works have to keep the credit to SwitchRecomp by MZ Labs and the startup screen. */
 /* PS5: vk_window.h on the console's display, through RADV's VideoOut WSI (VK_KHR_display). There is no window: the
-   surface is a display plane in the mode closest to 1080p60, the enumeration order of PS5_VulkanTemplate
-   base/VulkanSwapChain.cpp @ 91179df. */
+   surface is a display plane in the mode closest to 1080p at the refresh asked for, the enumeration order of PS5_VulkanTemplate
+   base/VulkanSwapChain.cpp @ 91179df.
+   The refresh: 120 by default (NXRT_PS5_REFRESH=60 keeps 59.94 Hz). The title declares that it may ask for 119.88 Hz and that
+   it supports VRR (sce_sys/param.json attribute3 0x40 | 0x40000, ps5/build_title.py), as recompia-ps5 does: the WSI then asks
+   VideoOut for 119.88 Hz when it opens the output, keeps it where the TV takes it (with the console's VRR on, the system makes
+   it VRR 119.88 Hz: each frame goes to the TV when it is done) and otherwise stays at 59.94 Hz and offers only that. At 60 the
+   WSI is pointed at no declaration (PS5_VIDEOOUT_PARAM_JSON=/dev/null), so the output stays at 59.94 Hz whatever the TV can do */
 #include "vk_window.h"
 #include "vk_internal.h"
 #include <stdlib.h>
 
 static int g_open, g_w, g_h, g_hz;
 
+/* The refresh asked for, set up before the WSI opens VideoOut (it reads PS5_VIDEOOUT_PARAM_JSON once, at the first display query) */
+static int wanted_hz(void){
+  static int hz;
+  if(!hz){
+    const char* e=getenv("NXRT_PS5_REFRESH"); hz= e && atoi(e)==60 ? 60 : 120;
+    if(hz==60 && setenv("PS5_VIDEOOUT_PARAM_JSON","/dev/null",1)!=0) VKRED("PS5_VIDEOOUT_PARAM_JSON could not be set: the output may go to 119.88 Hz");
+    VKLOG("display: %s (NXRT_PS5_REFRESH)", hz==120 ? "119.88 Hz asked for where the TV takes it (VRR where the console has it on), else 59.94" : "59.94 Hz");
+  }
+  return hz; }
+
 void nvn_window_set(void* hwnd){ (void)hwnd; }
 void nvn_window_resized(int w, int h){ (void)w; (void)h; }
 int vkw_open(const char* title, int width, int height, int hidden){
   (void)title; (void)width; (void)height; (void)hidden;
-  g_open=1; return 0; }
+  wanted_hz(); g_open=1; return 0; }
 void vkw_close(void){}
 int vkw_is_open(void){ return g_open; }
-const char* const* vkw_instance_exts(uint32_t* n){ static const char* const e[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_DISPLAY_EXTENSION_NAME}; *n=2; return e; }
+const char* const* vkw_instance_exts(uint32_t* n){ wanted_hz(); static const char* const e[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_DISPLAY_EXTENSION_NAME}; *n=2; return e; }
 
 #define DF(n) PFN_##n n=(PFN_##n)vkGetInstanceProcAddr(inst,#n)
 
-/* how far a mode is from 1920x1080 at 60 Hz: size first, then refresh */
+/* how far a mode is from 1920x1080 at the refresh asked for: size first, then refresh */
 static uint64_t mode_distance(VkDisplayModeParametersKHR m){
-  uint64_t w=m.visibleRegion.width, h=m.visibleRegion.height, hz=m.refreshRate;
-  uint64_t dw= w<1920? 1920-w : w-1920, dh= h<1080? 1080-h : h-1080, dr= hz<60000? 60000-hz : hz-60000;
+  uint64_t w=m.visibleRegion.width, h=m.visibleRegion.height, hz=m.refreshRate, want=(uint64_t)wanted_hz()*1000;
+  uint64_t dw= w<1920? 1920-w : w-1920, dh= h<1080? 1080-h : h-1080, dr= hz<want? want-hz : hz-want;
   return (dw+dh)*1000000+dr; }
 
 int vkw_create_surface(VkInstance inst, VkSurfaceKHR* out){

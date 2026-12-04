@@ -37,6 +37,7 @@ NVN = RT / "nvn"
 # the runtime's sources on the console: plat.c's place is plat_ps5.c; no GL, no SDL, no optional codecs yet
 RT_SOURCES = [("plat_ps5" if s == "plat" else s) for s in RUNTIME_SRC] + [
     "gpu_nogl", "shader_proc", "backend_ps5", "input_script", "prof_ps5", *(["tls_count_ps5"] if os.environ.get("SWR_TLS_COUNT") else []), "entry", "host1x", "edenvk_stub"]
+ATTRIBUTE3 = 0x40 | 0x40000   # param.json: may ask for 119.88 Hz, declares VRR (title_setup)
 NVN_SKIP = {"vk_window.c", "vk_window_hwnd.c", "vk_window_x11.c"}   # the other systems' windows (host/vk_window_ps5.c)
 COMMON = ["-march=znver2", "-fPIC", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
           "-D__PS5__", "-D__PROSPERO__"]
@@ -57,6 +58,16 @@ def title_setup(env: dict[str, str]) -> Path:
                         "--title-id", TITLE_ID, "--name", TITLE_NAME, "--refresh", "60"], check=True, env=env)
     # the home screen's tile (link-title.sh copies the title's sce_sys/icon0.png into dist/): the launcher's own icon
     # (launcher/assets/orbitals-icon.png, tools/launcher_art) at the console's 512x512; a title without one gets no tile
+    # param.json attribute3 (read by the console when the title is registered, so a change needs the folder registered again):
+    # 0x40 lets the title ask VideoOut for 119.88 Hz, 0x40000 declares VRR as retail titles with VRR do. With the console's VRR
+    # on, the system makes the 119.88 Hz request VRR 119.88 Hz without "Apply to Unsupported Games" (recompia-ps5's
+    # tools/ps5/build_titles.py; ps5/mesa-patches/ps5_mesa-videoout-vrr-keep-120.patch keeps 119.88 Hz when a VRR TV idles at its
+    # lowest rate). The runtime asks for it unless NXRT_PS5_REFRESH=60 (runtime/nvn/host/vk_window_ps5.c)
+    param = TITLE / "ps5/sce_sys/param.json"
+    data = json.loads(param.read_text())
+    if data.get("attribute3") != ATTRIBUTE3:
+        data["attribute3"] = ATTRIBUTE3
+        param.write_text(json.dumps(data, indent=2) + "\n")
     icon = TITLE / "ps5/sce_sys/icon0.png"
     source = HERE / "sce_sys/icon0.png"
     if not icon.is_file() or icon.read_bytes() != source.read_bytes():
