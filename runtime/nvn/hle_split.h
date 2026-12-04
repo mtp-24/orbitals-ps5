@@ -60,28 +60,56 @@ static const void *split_pick2(const uint64_t *h, int n, int *list, uint32_t *to
     if (!cut || at < *total / 4 || at > *total - *total / 4) return NULL;
     *list = cl; *before = at; return cut;
 }
-// The same pick in one walk: the candidates are kept with what the second walk would test (the first report before them, their record number and draws)
-// and tested once the walk has the totals, in walk order, so the earliest of equally near ones wins as before. The walks cost the translation thread
-// 1.9 % of its samples (PS5, 2026-12-04). More than SPLIT_CANDS candidates: the two walks. NXRT_VK_SPLIT_ONEPASS=0: always the two walks
+// The same pick in one walk (split_pick_n): the candidates are kept with what the second walk would test (the first report before them, their record number
+// and draws) and tested once the walk has the totals, in walk order, so the earliest of equally near ones wins as before. The walks cost the translation
+// thread 1.9 % of its samples (PS5, 2026-12-04). More than SPLIT_CANDS candidates: the two walks. NXRT_VK_SPLIT_ONEPASS=0: always the two walks
 #ifndef SPLIT_CANDS
 #define SPLIT_CANDS 256   // (the test lowers it)
 #endif
 int vkc_int(const char *name, int def);
-static const void *split_pick(const uint64_t *h, int n, int *list, uint32_t *total, uint32_t *before) {
+// The cuts of a submission among `ways` workers (NXRT_VK_SPLIT_WAYS, 2 to SPLIT_WAYS_MAX): cut k (0-based) nearest (k + 1) / ways of the draws, each a
+// candidate that passes the same tests as the one cut of two ways (every test is about the records on either side of that one cut, so any set of
+// passing cuts is valid), in walk order, each piece at least half of an even share. When `ways` pieces cannot be had, fewer are tried; with 2 the pick
+// is split_pick's exactly (the nearest to half, the earliest of equally near ones, a quarter at least on each side). Returns the number of cuts (0: none),
+// with each one's record, list and the draws before it; *total: the submission's draws. More than SPLIT_CANDS candidates: one cut by the two walks
+enum { SPLIT_WAYS_MAX = 4 };
+static int split_pick_n(const uint64_t *h, int n, int ways, const void **cut, int *list, uint32_t *before, uint32_t *total) {
     static int one = -1; if (one < 0) one = vkc_int("split_onepass", 1);
-    if (!one) return split_pick2(h, n, list, total, before);
-    split_cand c[SPLIT_CANDS]; uint32_t draws = 0, at = 0; const uint8_t *cut = NULL; int cl = 0; uint64_t budget = 1u << 24;
+    if (ways > SPLIT_WAYS_MAX) ways = SPLIT_WAYS_MAX;
+    if (ways < 2) return 0;
+    if (!one) { const void *c = split_pick2(h, n, list, total, before); if (!c) return 0; cut[0] = c; return 1; }
+    split_cand c[SPLIT_CANDS]; uint32_t draws = 0, at = 0; const uint8_t *cp = NULL; int cl = 0; uint64_t budget = 1u << 24;
     split_state ss = {0}; ss.cand = c; ss.maxcand = SPLIT_CANDS;
-    for (int i = 0; i < n; i++) if (h[i] && split_count((const uint8_t *)(uintptr_t)h[i], 0, &budget, &draws, &cut, &at, &cl, i, UINT32_MAX, &ss)) return NULL;
-    *total = draws; if (draws < SPLIT_MIN || ss.waits) return NULL;
-    if (ss.overflow) return split_pick2(h, n, list, total, before);
-    uint32_t half = draws / 2; cut = NULL; at = 0;
+    for (int i = 0; i < n; i++) if (h[i] && split_count((const uint8_t *)(uintptr_t)h[i], 0, &budget, &draws, &cp, &at, &cl, i, UINT32_MAX, &ss)) return 0;
+    *total = draws; if (draws < SPLIT_MIN || ss.waits) return 0;
+    if (ss.overflow) { const void *x = split_pick2(h, n, list, total, before); if (!x) return 0; cut[0] = x; return 1; }
+    int ok[SPLIT_CANDS], nok = 0;   // the candidates that pass, in walk order
     for (int k = 0; k < ss.ncand; k++) {
         const split_cand *x = &c[k];
         if (x->first_report && x->first_report < x->rec && ss.last_cond > x->rec) continue;   // a condition after the cut reads a report before it
         if (!(ss.last_signal < x->rec)) continue;                                            // a signal after the cut
-        if (!cut || (x->draws > half ? x->draws - half : half - x->draws) < (at > half ? at - half : half - at)) { cut = x->p; at = x->draws; cl = x->list; }
+        ok[nok++] = k;
     }
-    if (!cut || at < draws / 4 || at > draws - draws / 4) return NULL;
-    *list = cl; *before = at; return cut;
+    for (int w = ways; w >= 2; w--) {
+        int pick[SPLIT_WAYS_MAX - 1], from = 0, good = 1;
+        for (int k = 0; k < w - 1 && good; k++) {
+            uint32_t target = (uint32_t)((uint64_t)draws * (uint64_t)(k + 1) / (uint64_t)w); int best = -1;
+            for (int j = from; j < nok; j++) {
+                uint32_t d = c[ok[j]].draws, bd = best < 0 ? 0 : c[ok[best]].draws;
+                if (best < 0 || (d > target ? d - target : target - d) < (bd > target ? bd - target : target - bd)) best = j;
+            }
+            if (best < 0) good = 0; else { pick[k] = best; from = best + 1; }
+        }
+        if (!good) continue;
+        uint32_t min = draws / (2 * (uint32_t)w), prev = 0;   // every piece at least half an even share (two ways: a quarter, as split_pick)
+        for (int k = 0; k < w - 1 && good; k++) { uint32_t d = c[ok[pick[k]]].draws; if (d - prev < min) good = 0; prev = d; }
+        if (!good || draws - prev < min) continue;
+        for (int k = 0; k < w - 1; k++) { const split_cand *x = &c[ok[pick[k]]]; cut[k] = x->p; list[k] = x->list; before[k] = x->draws; }
+        return w - 1;
+    }
+    return 0;
+}
+static const void *split_pick(const uint64_t *h, int n, int *list, uint32_t *total, uint32_t *before) {   // one cut, two ways
+    const void *cut[1]; int m = split_pick_n(h, n, 2, cut, list, before, total);
+    return m ? cut[0] : NULL;
 }

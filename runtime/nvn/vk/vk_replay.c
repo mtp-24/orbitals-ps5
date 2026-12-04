@@ -4,7 +4,7 @@
 // winding rules (draw_), clears with their scissor and channel mask (OP_CLEAR_COLOR / OP_CLEAR_DS), copies (copy_b2t / copy_t2b / copy_t2t) with the
 // storage mirror of storage-backed textures, counters (occlusion queries summed from reset to report). The Vulkan side is ours: dynamic rendering, one
 // descriptor set per stage, extended dynamic state, the pool mirrors of vk_mem.c and the images of vk_tex.c, GENERAL as the resting layout of GPU images.
-#include "vk_replay_inst.h"   // first: the names this copy exports (copy 0 here, copy 1 through vk_replay_1.c)
+#include "vk_replay_inst.h"   // first: the names this copy exports (copy 0 here, copies 1 to 3 through vk_replay_1.c .. vk_replay_3.c)
 #include "game_profile.h"
 #include <stdarg.h>
 #include "vk_replay.h"
@@ -2718,8 +2718,7 @@ void vkr_set_queue_origin_lower_left(int on) { g_queue_origin_ll = on; }
 void vkr_set_depth_zero(int on) { g_depth_zero = on; }
 
 void vkr_stats(vkr_stats_t *s) { *s = g_st; }
-// The counters the periodic lines below report, beside g_st: copy 0 writes the lines for both copies (NXRT_VK_PARALLEL), so its numbers add copy 1's
-typedef struct { uint64_t gpu_ns, gpu_subs, n_bview, n_ds_set, n_ds_skip, n_set_reused, n_dup_set_binds, exec_cyc, exec_ns, rt_unbind_kept, rt_unbind_real; } vkr_counts_t;
+// The counters the periodic lines below report, beside g_st (vkr_counts_t, vk_replay.h): copy 0 writes the lines for every copy (NXRT_VK_PARALLEL), so its numbers add the others'
 void vkr_counts(vkr_counts_t *c) {
     *c = (vkr_counts_t){atomic_load(&g_gpu_ns), atomic_load(&g_gpu_subs), g_n_bview, g_n_ds_set, g_n_ds_skip, g_n_set_reused, g_n_dup_set_binds, g_exec_cyc, g_exec_ns,
                         g_rt_unbind_kept, g_rt_unbind_real};
@@ -2829,15 +2828,15 @@ void vkr_frame(uint64_t frame) {
     if (g_pd) PD("---- the frame after present %llu ----", (unsigned long long)frame);
 
     if (frame % 60 || frame == pf) return;
-    // The lines of the work both copies share (GPU time, replay, calls, walks, unbinds, and the totals after them) are copy 0's, with copy 1's counts added
-    // once copy 1 has started (NXRT_VK_PARALLEL); the debug lines of one copy's own counters (setstats, rtw, pw, ub_keep, ubstat, phases) each copy writes for itself
+    // The lines of the work both copies share (GPU time, replay, calls, walks, unbinds, and the totals after them) are copy 0's, with the other copies' counts added
+    // once they have started (NXRT_VK_PARALLEL); the debug lines of one copy's own counters (setstats, rtw, pw, ub_keep, ubstat, phases) each copy writes for itself
     enum { SUM = VKR_INSTANCE == 0 };
     vkr_counts_t c; vkr_counts(&c);
     vkr_stats_t s = g_st;
 #if VKR_INSTANCE == 0
-    { int vkr_parallel_started(void); void vkr1_counts(vkr_counts_t *); void vkr1_stats(vkr_stats_t *);
-      if (vkr_parallel_started()) {   // every field of both is a count; started, not ready: copy 1's counts never leave the sums (no deltas below zero)
-          vkr_counts_t c1; vkr1_counts(&c1); vkr_stats_t s1; vkr1_stats(&s1);
+    { int vkr_parallel_started(void);
+      for (int k = 1; k < vkr_parallel_started(); k++) {   // every field of each is a count; started, not ready: a copy's counts never leave the sums (no deltas below zero)
+          vkr_counts_t c1; vkr_stats_t s1; vkr_copy_counts(k, &c1, &s1);
           for (size_t i = 0; i < sizeof c / sizeof(uint64_t); i++) ((uint64_t *)&c)[i] += ((const uint64_t *)&c1)[i];
           for (size_t i = 0; i < sizeof s / sizeof(uint64_t); i++) ((uint64_t *)&s)[i] += ((const uint64_t *)&s1)[i]; } }
 #endif
