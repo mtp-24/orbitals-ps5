@@ -1899,7 +1899,7 @@ static void frame_stats(uint64_t n, double interval_ms, uint64_t now, double que
 static uint32_t *g_calls_prev;
 static void nvn_calls(uint64_t n, int snapshot) {
     if (!g_calls_prev && !(g_calls_prev = calloc(nxrt_hle_count, sizeof *g_calls_prev))) return;
-    char line[2048]; size_t o = 0; unsigned nf = 0; uint64_t nc = 0;
+    char line[2048]; size_t o = 0; unsigned nf = 0; uint64_t nc = 0; line[0] = 0;   // (empty when the frame made no calls)
     int detail = !snapshot && (n == 2 || n == 3 || n % 3000 == 0);
     for (unsigned i = 0; i < nxrt_hle_count; i++) {
         if (nxrt_hle_table[i].kind != NXRT_HLE_NVN) continue;

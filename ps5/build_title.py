@@ -154,12 +154,18 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
     #                (longshot's title with counters for its whole game, +103 MB, did not load)
     #   PS5_PGO_USE=<.profdata>  builds the runtime and the lifted code with that profile (llvm@22's llvm-profdata merge)
     pgo, pgo_list, pgo_use = os.environ.get("PS5_PGO", ""), os.environ.get("PS5_PGO_LIST", ""), os.environ.get("PS5_PGO_USE", "")
+    #   PS5_PGO_PARTS=rt,nvn,lift  which of them count (all by default). A counting runtime froze Orbitals at the title,
+    #                every time, with or without the writer and with one translation thread (5 December)
+    parts = set(os.environ.get("PS5_PGO_PARTS", "rt,nvn,lift").split(","))
     if pgo == "gen":
-        for f in (rt, nvn_c, nvn_cxx):
-            f.append("-fprofile-instr-generate")
-        if pgo_list:
+        if "rt" in parts:
+            rt.append("-fprofile-instr-generate")
+        if "nvn" in parts:
+            for f in (nvn_c, nvn_cxx):
+                f.append("-fprofile-instr-generate")
+        if pgo_list and "lift" in parts:
             lift += ["-fprofile-instr-generate", f"-fprofile-list={Path(pgo_list).resolve()}"]
-        print(f"PGO: counting the runtime{' and the lifted functions in ' + pgo_list if pgo_list else ''}")
+        print(f"PGO: counting {', '.join(sorted(parts & {'rt', 'nvn', 'lift'}))}{' (lifted: the functions in ' + pgo_list + ')' if pgo_list and 'lift' in parts else ''}")
     elif pgo:
         raise SystemExit(f"PS5_PGO={pgo}: only gen (PS5_PGO_USE=<file> builds with a profile)")
     if pgo_use:

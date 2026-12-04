@@ -50,6 +50,12 @@ extern const char __stop___llvm_prf_names[] __attribute__((weak, visibility("hid
 #error "pgo_ps5.c writes raw profile format 10 (clang 19-22); check LLVM's InstrProfData.inc for this clang"
 #endif
 enum { DATA_SIZE = 64, RAW_VERSION = 10 };
+#ifdef PGO_HOST_TEST
+#define PGO_LOG(...) fprintf(stderr, __VA_ARGS__)
+#else
+void logf_(int lvl, const char* fmt, ...);   /* rt.h's LOG: into Orbitals.log (stderr does not reach it) */
+#define PGO_LOG(...) logf_(1, __VA_ARGS__)
+#endif
 
 static int pgo_write(const char* path){
   const char *cb=PGO_CNT_BEGIN, *ce=PGO_CNT_END, *db=PGO_DAT_BEGIN, *de=PGO_DAT_END, *nb=PGO_NAM_BEGIN, *ne=PGO_NAM_END;
@@ -103,11 +109,11 @@ void pgo_start(void){
   static int started; const char* e=getenv("NXRT_PGO");
   if(!e || !*e || started) return;
   started=1;
-  if(!PGO_CNT_BEGIN || PGO_CNT_END<=PGO_CNT_BEGIN){ fprintf(stderr,"pgo: NXRT_PGO set, but this build counts nothing (PS5_PGO=gen)\n"); return; }
+  if(!PGO_CNT_BEGIN || PGO_CNT_END<=PGO_CNT_BEGIN){ PGO_LOG("pgo: NXRT_PGO set, but this build counts nothing (PS5_PGO=gen)\n"); return; }
   pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a,128*1024);
   if(!pthread_create(&t,&a,pgo_thread,strdup(e))) pthread_detach(t);
   pthread_attr_destroy(&a);
-  fprintf(stderr,"pgo: counters (%llu bytes) to %s\n",(unsigned long long)(PGO_CNT_END-PGO_CNT_BEGIN),e); }
+  PGO_LOG("pgo: counters (%llu bytes) to %s\n",(unsigned long long)(PGO_CNT_END-PGO_CNT_BEGIN),e); }
 
 #ifdef PGO_HOST_TEST
 int pgo_host_write(const char* path){ return pgo_write(path); }
