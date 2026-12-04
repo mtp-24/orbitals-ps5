@@ -1,4 +1,4 @@
-// The cut of a submission between the two translation workers (NXRT_VK_SPLIT=1): included by hle_nvn.c after SPLIT_MIN, and by
+// The cut of a submission between the translation workers (NXRT_VK_SPLIT, on by default): included by hle_nvn.c after SPLIT_MIN, and by
 // tests/test_split_pick.c, which checks the one-walk pick against the two walks on random record streams
 #pragma once
 #ifndef SPLIT_MIN_NOW

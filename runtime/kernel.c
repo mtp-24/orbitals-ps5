@@ -93,7 +93,7 @@ static void waiter_del(KObj* o, KThread* t){
    NXRT_WAIT_SPIN_US=N  (10) a wait watches its own woken flag for up to N us (g_klock released) before it sleeps */
 static int g_wake_late=-1; static i64 g_wait_spin_ns=-1;
 static void sync_env(void){
-  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); g_wake_late= !e || *e!='0'; }
+  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); g_wake_late= !e || atoi(e)!=0; }
   if(g_wait_spin_ns<0){ const char* e=getenv("NXRT_WAIT_SPIN_US"); i64 v= e? (i64)strtoll(e,NULL,10)*1000 : 10000; g_wait_spin_ns= v>0 && v<=1000000? v : 0; } }
 enum { WQ_N = 64 };
 static __thread KThread* g_wq[WQ_N];

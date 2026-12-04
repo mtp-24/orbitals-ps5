@@ -149,23 +149,26 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
     lift = ["-std=gnu17", *COMMON, *shlex.split(os.environ.get("PS5_LIFT_OPT", "-O2")), "-fwrapv", "-w", f"-I{RT}", "-foptimize-sibling-calls",
             "-fno-semantic-interposition", "-fvisibility=hidden", "-Dswr_interp_entry=swr_module_interp_entry"]
     # Profile-guided builds (runtime/pgo_ps5.c; the counters come off the console with NXRT_PGO):
-    #   PS5_PGO=gen  counts the runtime (rt, NVN), and with PS5_PGO_LIST=<file> the lifted functions it names
+    #   PS5_PGO=gen  counts what PS5_PGO_PARTS names (below), the lifted functions only those PS5_PGO_LIST=<file> names
     #                (clang -fprofile-list: "fun:F_..." lines, ps5/order_file.py --pgo-list): never every lifted function
     #                (longshot's title with counters for its whole game, +103 MB, did not load)
-    #   PS5_PGO_USE=<.profdata>  builds the runtime and the lifted code with that profile (llvm@22's llvm-profdata merge)
+    #   PS5_PGO_USE=<.profdata>  builds the runtime and the lifted code with that profile (llvm@22's llvm-profdata merge);
+    #                off (or 0) for none. How to make a profile: ps5/pgo/README.md
     pgo, pgo_list, pgo_use = os.environ.get("PS5_PGO", ""), os.environ.get("PS5_PGO_LIST", ""), os.environ.get("PS5_PGO_USE", "")
     # The default profile: ps5/pgo/orbitals.profdata (session pgo1c, 5 December: the 3,000 hottest lifted functions, gameplay
     # with two players; pgo2: +1.2 fps moving, 47.3 to 48.5). Used unless PS5_PGO_USE names another or is "off", and never in
     # a counting build. Lifted functions it does not cover, or that changed since, build as without it (clang skips a
-    # function whose shape no longer matches the profile); make a new one after the lifter changes (CONSOLE-PLAN-offline.md)
+    # function whose shape no longer matches the profile); make a new one after the lifter changes (ps5/pgo/README.md)
     default_profile = Path(__file__).resolve().parent / "pgo" / "orbitals.profdata"
-    if pgo_use == "off" or pgo == "gen":
+    if pgo_use in ("off", "0") or pgo == "gen":
         pgo_use = ""
     elif not pgo_use and default_profile.exists():
         pgo_use = str(default_profile)
     #   PS5_PGO_PARTS=rt,nvn,lift  which of them count (all by default). A counting runtime froze Orbitals at the title,
-    #                every time, with or without the writer and with one translation thread (5 December)
-    parts = set(os.environ.get("PS5_PGO_PARTS", "rt,nvn,lift").split(","))
+    #                every time, with or without the writer and with one translation thread (5 December): count lift only
+    parts = {p.strip() for p in os.environ.get("PS5_PGO_PARTS", "rt,nvn,lift").split(",") if p.strip()}
+    if pgo == "gen" and (not parts or parts - {"rt", "nvn", "lift"}):
+        raise SystemExit(f"PS5_PGO_PARTS={os.environ.get('PS5_PGO_PARTS')!r}: one or more of rt, nvn, lift")
     if pgo == "gen":
         if "rt" in parts:
             rt.append("-fprofile-instr-generate")
@@ -177,7 +180,11 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
         print(f"PGO: counting {', '.join(sorted(parts & {'rt', 'nvn', 'lift'}))}{' (lifted: the functions in ' + pgo_list + ')' if pgo_list and 'lift' in parts else ''}")
     elif pgo:
         raise SystemExit(f"PS5_PGO={pgo}: only gen (PS5_PGO_USE=<file> builds with a profile)")
+    profile_dep = ""   # the profile as an input of every object it builds: one changed in place builds them again
     if pgo_use:
+        if not Path(pgo_use).is_file():
+            raise SystemExit(f"PS5_PGO_USE={pgo_use}: no such profile (off builds without one)")
+        profile_dep = f" | {ninja_path(Path(pgo_use).resolve())}"
         use = f"-fprofile-instr-use={Path(pgo_use).resolve()}"
         for f in (rt, nvn_c, nvn_cxx, lift):
             f.append(use)
@@ -206,7 +213,7 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
         obj = OBJ / relative
         obj.parent.mkdir(parents=True, exist_ok=True)
         objects.append(obj)
-        ninja.append(f"build {ninja_path(obj)}: {rule} {ninja_path(source)}")
+        ninja.append(f"build {ninja_path(obj)}: {rule} {ninja_path(source)}{profile_dep if rule != 'astc' else ''}")
     manifest = OBJ / "build.ninja"
     text = "\n".join(ninja) + "\n"
     if not manifest.exists() or manifest.read_text() != text:
