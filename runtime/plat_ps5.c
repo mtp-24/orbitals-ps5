@@ -80,6 +80,7 @@ void catchReturnFromMain(int status){ plat_exit(status,1); }
    sets) come from a file: one KEY=VALUE a line, # comments. A variable already set wins. Read before anything else
    looks at the environment; the file's lines are logged once the log is open (plat_env_log) */
 static char g_env_seen[1024];
+static i64 g_spin_ns=-1;   /* NXRT_SLEEP_SPIN_US in ns, -1 not read yet (plat_sleep_ns) */
 void plat_env_file(const char* path){
   FILE* f=fopen(path,"r"); if(!f) return; char ln[1024]; size_t used=0;
   while(fgets(ln,sizeof ln,f)){
@@ -95,7 +96,9 @@ void plat_env_file(const char* path){
     setenv(s,v,0);
     int w=snprintf(g_env_seen+used,sizeof g_env_seen-used,"%s%s=%s",used? " " : "",s,v);
     if(w>0 && used+(size_t)w<sizeof g_env_seen) used+=(size_t)w; }
-  fclose(f); }
+  fclose(f);
+  { extern void cnt_env(void); cnt_env(); }   /* switches read before the file (constructors, an early sleep): read again */
+  __atomic_store_n(&g_spin_ns,-1,__ATOMIC_RELAXED); }
 void plat_env_log(void){ if(g_env_seen[0]) LOG("environment from Orbitals.env: %s\n",g_env_seen); }
 
 /* ======================================================= mutex / condvar */
@@ -265,7 +268,6 @@ void plat_thread_exit(void){ ps5_pthread_exit(NULL); }
 
 /* NXRT_SLEEP_SPIN_US=<us> (0, off, by default): a sleep stops this much short of its end and spins the rest, as dkb's and
    recompia's do (a nanosleep on the console returns late; how late: NXRT_COUNT's host sleeps). Read once */
-static i64 g_spin_ns=-1;
 static i64 spin_ns(void){
   i64 v=__atomic_load_n(&g_spin_ns,__ATOMIC_RELAXED);
   if(v<0){ const char* e=getenv("NXRT_SLEEP_SPIN_US"); v= e? (i64)strtoll(e,NULL,10)*1000 : 0; if(v<0) v=0; __atomic_store_n(&g_spin_ns,v,__ATOMIC_RELAXED); }

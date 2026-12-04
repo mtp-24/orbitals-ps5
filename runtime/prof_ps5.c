@@ -47,7 +47,8 @@ static void hotpc_write(u64 seconds){
   FILE* f=fopen(path,"w"); if(!f) return;
   for(u32 i=0;i<HOTPC;i++) if(g_hotpc[i].key) fprintf(f,"%llx %u\n",(unsigned long long)g_hotpc[i].key-1,g_hotpc[i].n);
   fclose(f); memset(g_hotpc,0,sizeof *g_hotpc*HOTPC); }
-__attribute__((constructor)) static void cnt_init(void){ const char* e=getenv("NXRT_COUNT"); g_cnt_on= e && *e=='1'; }
+void cnt_env(void){ const char* e=getenv("NXRT_COUNT"); g_cnt_on= e && *e=='1'; }   /* after Orbitals.env (plat_env_file) */
+__attribute__((constructor)) static void cnt_init(void){ cnt_env(); }
 static void cpus(FILE* f, const u32* c){ u32 n=0; for(int i=0;i<16;i++) n+=c[i]; if(!n) return;
   fprintf(f,"      on CPUs:"); for(int i=0;i<16;i++) if(c[i]) fprintf(f," %d:%.0f%%",i,100.0*c[i]/n); fprintf(f,"\n"); }
 static void cnt_report(FILE* f, unsigned long long frames){
