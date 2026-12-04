@@ -94,8 +94,8 @@ void kobj_signal(KObj* o){ pm_lock(&g_klock); kobj_signal_nl(o); pm_unlock(&g_kl
 
 /* call with the lock held. 1 = woken, 0 = timeout */
 static int sleep_nl(KThread* t, i64 timeout){
-  if(g_cnt_on && !t->woken) CNT_ADD(waits,1);
-  int blocked=!t->woken;
+  int blocked=!t->woken && timeout!=0;
+  if(g_cnt_on && blocked) CNT_ADD(waits,1);   /* (one that times out counts too) */
   if(timeout<0){ while(!t->woken) pc_wait(&t->cv,&g_klock,-1); return blocked? woke_nl(t) : 1; }
   u64 end=plat_ns()+(u64)timeout;
   while(!t->woken){ u64 now=plat_ns(); if(now>=end) return 0; pc_wait(&t->cv,&g_klock,(i64)(end-now)); }

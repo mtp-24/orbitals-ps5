@@ -221,6 +221,8 @@ def link(sdk: Path, aggregate: Path, env: dict[str, str]) -> Path | None:
     text = script.read_text()
     hook = '-e _start ${PS5_LINK_EXTRA:-} -o "$work/link/llvm-pie.elf"'
     if hook not in text:
+        if '-e _start -o "$work/link/llvm-pie.elf"' not in text:
+            sys.exit(f"{script}: its final link line changed; PS5_ORDER's hook cannot go in")
         script.write_text(text.replace('-e _start -o "$work/link/llvm-pie.elf"', hook))
     order = os.environ.get("PS5_ORDER", "")
     extra = f"--symbol-ordering-file={Path(order).resolve()} --no-warn-symbol-ordering" if order else ""

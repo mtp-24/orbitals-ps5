@@ -151,9 +151,9 @@ static void write_window(u64 seconds){
             100.0*t->running/t->ticks,100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1));
     if(g_cnt_on) cpus(f,t->cpu); }
   if(g_focus){ ThreadCount* t=&g_ftc; u32 pcs=t->game+t->runtime+t->wait+t->other;
-    if(g_cnt_on) cpus(f,t->cpu);
     fprintf(f,"  focus thread                       samples %5u   game %3.0f%%  runtime %3.0f%%  waits %3.0f%%  other %3.0f%%\n",pcs,
             100.0*t->game/(pcs? pcs : 1),100.0*t->runtime/(pcs? pcs : 1),100.0*t->wait/(pcs? pcs : 1),100.0*t->other/(pcs? pcs : 1));
+    if(g_cnt_on) cpus(f,t->cpu);
     fprintf(f,"\nfocus thread's runtime (offset + 1, %% of its samples):\n"); top_cut(f,g_foff,OFFS,pcs,600,10000,"  %6.2f%%  +%llx\n");   /* down to 0.01 %: its time is spread over many 64-byte buckets, and prof_symbols.py sums them by function */
     fprintf(f,"\nfocus thread's libkernel samples by the nearest named function (%% of its samples):\n");
     for(int i=0;i<KFN;i++) if(g_kcnt[i]) fprintf(f,"  %6.2f%%  %s%s\n",100.0*g_kcnt[i]/(pcs? pcs : 1),k_kfn[i],g_kaddr[i]? "" : " (not found)");

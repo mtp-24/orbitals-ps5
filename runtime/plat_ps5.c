@@ -319,7 +319,7 @@ void plat_pin(int role, u64 guest_id){
   if(!m) m=pin_lookup("NXRT_PIN",names[role]);
   m&=0x1fffull;
   if(m){ int r=scePthreadSetaffinity(pthread_self(),m);
-    static int said[4]; if(!said[role] || r){ said[role]=1; LOG("pin: %s thread%s%s to CPUs %#llx (%d)\n",names[role],guest_id? " " : "",guest_id? key : "",(unsigned long long)m,r); } }
+    static int said[4], failed; if(!said[role] || (r && !failed)){ said[role]=1; if(r) failed=1; LOG("pin: %s thread%s%s to CPUs %#llx (%d)\n",names[role],guest_id? " " : "",guest_id? key : "",(unsigned long long)m,r); } }
   u64 pr=pin_lookup("NXRT_PIN_PRIO",names[role]);
   if(pr>=256 && pr<=767) pthread_setprio(pthread_self(),(int)pr); }
 
