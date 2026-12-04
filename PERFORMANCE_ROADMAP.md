@@ -144,7 +144,7 @@ are backed up in `build/orbitals-debug/codex-lowcpu-rollback`.
    them (3.7 a frame, 0.6 ms) and the first still translates all 4,380 draws (25.4 ms). The second replay copy costs 0.3 ms a frame even
    with the switch off. Translation already overlaps the game's own recording; a gain needs one big submission split across workers
    (ranges of draws, each from a state snapshot at its first record), a larger change with the same ordering rules.
-   **Split submissions, landed (2026-12-03, `NXRT_VK_PARALLEL=1 NXRT_VK_SPLIT=1`, off by default):** a submission of 1,200 draws or more
+   **Split submissions, landed (2026-12-03, `NXRT_VK_PARALLEL=1 NXRT_VK_SPLIT=1`, off by default; on by default since 2026-12-05):** a submission of 1,200 draws or more
    is cut at a target bind near half its draws; worker 1 walks the first half's state and translates the rest. Old PS5, co-op spawn view,
    1080p: the translation thread 24.6 -> 16.3 ms, worker 2 ~9 ms alongside, 0 repeated frames in every window; 1800p scene with DCC:
    30 fps, 0-1 repeated frames a window (11-17 without). Nine review rounds (uploads into the first half's buffer, one occlusion sum,

@@ -99,20 +99,24 @@ static void waiter_del(KObj* o, KThread* t){
 #endif
 static int g_wake_late=-1; static i64 g_wait_spin_ns=-1;
 static void sync_env(void){
-  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); g_wake_late= e? atoi(e)!=0 : PLAT_WAKE_LATE_DEFAULT; }
+  if(g_wake_late<0){ const char* e=getenv("NXRT_WAKE_LATE"); int v= e? atoi(e)!=0 : PLAT_WAKE_LATE_DEFAULT;
+#ifndef __PS5__
+    v=0;   /* no flushing pm_unlock off PS5: a queued wake would never be signalled */
+#endif
+    __atomic_store_n(&g_wake_late,v,__ATOMIC_RELAXED); }
   if(g_wait_spin_ns<0){ const char* e=getenv("NXRT_WAIT_SPIN_US"); long long us= e? strtoll(e,NULL,10) : 10; g_wait_spin_ns= us<=0? 0 : us>1000? 1000000 : (i64)us*1000; } }   /* (up to 1 ms) */
 enum { WQ_N = 64 };
 static __thread KThread* g_wq[WQ_N];
 static __thread int g_wqn;
 void kernel_wake_flush(void){   /* (also from pm_unlock(&g_klock), after the release) */
-  if(g_wake_late<=0) return;   /* nothing queued: no thread-local lookup (emulated TLS on PS5) on every unlock */
+  if(__atomic_load_n(&g_wake_late,__ATOMIC_RELAXED)<=0) return;   /* nothing queued: no thread-local lookup (emulated TLS on PS5) on every unlock */
   while(g_wqn>0){ KThread* t=g_wq[--g_wqn]; pc_signal(&t->cv); } }
 
 static void wake(KThread* t, int result){
   t->wait_result=result; if(g_cnt_on) t->wake_ns=plat_ns();
   __atomic_store_n(&t->woken,1,__ATOMIC_RELEASE);   /* (NXRT_WAIT_SPIN_US reads it without g_klock) */
-  if(g_wake_late<0) sync_env();
-  if(g_wake_late && g_wqn<WQ_N){ g_wq[g_wqn++]=t; return; }
+  int late=__atomic_load_n(&g_wake_late,__ATOMIC_RELAXED); if(late<0){ sync_env(); late=__atomic_load_n(&g_wake_late,__ATOMIC_RELAXED); }
+  if(late && g_wqn<WQ_N){ g_wq[g_wqn++]=t; return; }
   pc_signal(&t->cv); }
 
 static int woke_nl(KThread* t){   /* NXRT_COUNT: a blocked wait ended by a wake: its wake-to-run time */

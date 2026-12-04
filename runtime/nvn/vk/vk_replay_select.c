@@ -3,7 +3,8 @@
 // (swr_tls.vkr), every other thread uses copy 0. Calls that
 // carry a submission's work go to the calling thread's copy; settings and per-frame or per-object housekeeping go to every copy in use; the debug
 // dumps stay with copy 0, except NXRT_VK_PASSDUMP / NXRT_VK_TEXDUMP: each copy reads them, so with parallel translation (on by
-// default) a worker dumps only its own pieces of a split submission; set NXRT_VK_PARALLEL=0 for whole submissions
+// default) a worker dumps only its own pieces of a split submission, and the DM_CTL passdump / texdump commands (copy 0 only)
+// catch only copy 0's share; set NXRT_VK_PARALLEL=0 for whole submissions
 #include "vk_replay.h"
 
 #define VKR_DECL(P) \
