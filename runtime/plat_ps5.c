@@ -263,11 +263,25 @@ int plat_thread(PThreadFn fn, void* arg, size_t stack){
    in no set order and can free their emulated TLS storage before them (ps5platform/libc.h, src/cxa.c) */
 void plat_thread_exit(void){ ps5_pthread_exit(NULL); }
 
+/* NXRT_SLEEP_SPIN_US=<us> (0, off, by default): a sleep stops this much short of its end and spins the rest, as dkb's and
+   recompia's do (a nanosleep on the console returns late; how late: NXRT_COUNT's host sleeps). Read once */
+static i64 g_spin_ns=-1;
+static i64 spin_ns(void){
+  i64 v=__atomic_load_n(&g_spin_ns,__ATOMIC_RELAXED);
+  if(v<0){ const char* e=getenv("NXRT_SLEEP_SPIN_US"); v= e? (i64)strtoll(e,NULL,10)*1000 : 0; if(v<0) v=0; __atomic_store_n(&g_spin_ns,v,__ATOMIC_RELAXED); }
+  return v; }
 void plat_sleep_ns(i64 ns){
   if(ns<=0){ sched_yield(); return; }
-  struct timespec ts={ns/1000000000,ns%1000000000};
   u64 t0= g_cnt_on? plat_ns() : 0;
-  while(nanosleep(&ts,&ts)==-1 && errno==EINTR);
+  i64 spin=spin_ns();
+  if(spin){
+    u64 end=(t0? t0 : plat_ns())+(u64)ns;
+    if(ns>spin){ i64 s=ns-spin; struct timespec ts={s/1000000000,s%1000000000}; while(nanosleep(&ts,&ts)==-1 && errno==EINTR); }
+    while(plat_ns()<end) __builtin_ia32_pause();
+  } else {
+    struct timespec ts={ns/1000000000,ns%1000000000};
+    while(nanosleep(&ts,&ts)==-1 && errno==EINTR);
+  }
   if(t0){ int b=cnt_sleep_bin(ns); CNT_ADD(sleep_n[b],1); CNT_ADD(sleep_req[b],ns); CNT_ADD(sleep_got[b],plat_ns()-t0); }
 }
 

@@ -37,6 +37,16 @@ typedef struct {
 static ThreadCount g_tc[THREADS];
 void (*prof_tls_report)(FILE*, unsigned long long);   /* set by tls_count_ps5.c in a measurement build */
 int g_cnt_on; Cnt g_cnt;
+/* NXRT_COUNT: every game-code sample by its offset in the title (64-byte buckets), written whole to hotpc-<s>.txt each window:
+   ps5/order_file.py turns them into a linker symbol order (the hot lifted functions together) */
+enum { HOTPC = 1 << 18 };
+static Bucket* g_hotpc;
+static void hotpc_write(u64 seconds){
+  if(!g_hotpc) return;
+  char path[1200]; snprintf(path,sizeof path,"%shotpc-%04llu.txt",g_exedir,(unsigned long long)seconds);
+  FILE* f=fopen(path,"w"); if(!f) return;
+  for(u32 i=0;i<HOTPC;i++) if(g_hotpc[i].key) fprintf(f,"%llx %u\n",(unsigned long long)g_hotpc[i].key-1,g_hotpc[i].n);
+  fclose(f); memset(g_hotpc,0,sizeof *g_hotpc*HOTPC); }
 __attribute__((constructor)) static void cnt_init(void){ const char* e=getenv("NXRT_COUNT"); g_cnt_on= e && *e=='1'; }
 static void cpus(FILE* f, const u32* c){ u32 n=0; for(int i=0;i<16;i++) n+=c[i]; if(!n) return;
   fprintf(f,"      on CPUs:"); for(int i=0;i<16;i++) if(c[i]) fprintf(f," %d:%.0f%%",i,100.0*c[i]/n); fprintf(f,"\n"); }
@@ -106,7 +116,9 @@ static u64 guest_of(u64 pc){
 static void note(ThreadCount* tc, u64 pc){
   g_samples++;
   u64 g=guest_of(pc);
-  if(g){ tc->game++; count(g_fn,FUNCS,g); count(tc->fn,64,g); return; }
+  if(g){ tc->game++; count(g_fn,FUNCS,g); count(tc->fn,64,g);
+    if(g_hotpc) count(g_hotpc,HOTPC,((pc-(u64)(uintptr_t)__ehdr_start)&~63ull)+1);
+    return; }
   u64 base=(u64)(uintptr_t)__ehdr_start;
   if(pc>=base && pc<(u64)(uintptr_t)g_tc){ tc->runtime++; count(g_off,OFFS,((pc-base)&~63ull)+1); count(tc->rt,256,((pc-base)&~63ull)+1); return; }
   const char* mod=module_of(pc);
@@ -188,7 +200,7 @@ static void* prof_thread(void* arg){
         else if(g_ftc.wait!=w0 && caller) count(g_fwait,OFFS,((caller-(u64)(uintptr_t)__ehdr_start)&~15ull)+1); } }
     u64 now=plat_ns();
     if(now-window>=WINDOW_NS){
-      write_window((now-start)/1000000000ull);
+      write_window((now-start)/1000000000ull); hotpc_write((now-start)/1000000000ull);
       window=now; g_samples=0; g_nlib=0;
       memset(g_tc,0,sizeof g_tc); memset(g_fn,0,sizeof g_fn); memset(g_off,0,sizeof g_off);
       memset(&g_ftc,0,sizeof g_ftc); memset(g_foff,0,sizeof g_foff); memset(g_fwait,0,sizeof g_fwait); memset(g_kcnt,0,sizeof g_kcnt); g_kother=0; } }
@@ -205,6 +217,7 @@ void plat_prof_start(int boot){
   { u64 e=(u64)(uintptr_t)swr_lifted_end;   /* the marker behind the last lifted function; elsewhere (another link order), the old 1 MB */
     g_end= e>g_hi && e-g_hi<0x100000? e : g_hi+0x100000; }
   kfn_init();
+  if(g_cnt_on) g_hotpc=calloc(HOTPC,sizeof *g_hotpc);
   if(g_cnt_on){ extern int scePthreadGetaffinity(pthread_t, unsigned long long*); unsigned long long m=0;
     int r=scePthreadGetaffinity(pthread_self(),&m); fprintf(stderr,"counters on (NXRT_COUNT): this thread's CPU mask %#llx (%d)\n",m,r); }
   pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a,256*1024);

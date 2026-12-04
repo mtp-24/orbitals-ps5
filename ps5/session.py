@@ -24,9 +24,9 @@ class Tee(io.TextIOBase):
 
 
 def listing(c):
-    """the console folder's profile windows: name -> the LIST line's date (ftpsrv gives minutes), to tell a run's new files from older ones"""
+    """the console folder's profile windows (and NXRT_COUNT's hotpc- files): name -> the LIST line's date (ftpsrv gives minutes), to tell a run's new files from older ones"""
     lines = []; c.ftp().retrlines(f'LIST {drive.DIR}', lines.append)
-    return {l.split()[-1]: ' '.join(l.split()[5:8]) for l in lines if ' profile-' in l}
+    return {l.split()[-1]: ' '.join(l.split()[5:8]) for l in lines if ' profile-' in l or ' hotpc-' in l}   # hotpc-: NXRT_COUNT runs
 
 
 def restart(c):

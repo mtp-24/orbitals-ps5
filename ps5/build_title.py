@@ -215,13 +215,24 @@ def link(sdk: Path, aggregate: Path, env: dict[str, str]) -> Path | None:
     work.mkdir(parents=True, exist_ok=True)
     (work / "samples.txt").write_text("\n")   # link-title.sh's list of the template's samples: none
     log = work / "title-link.log"
+    # PS5_ORDER=<file>: the hot lifted functions together (ps5/order_file.py from an NXRT_COUNT run), through a hook put into
+    # the generated link-title.sh (its final link takes no extra flags of its own)
+    script = TITLE / "ps5/tools/link-title.sh"
+    text = script.read_text()
+    hook = '-e _start ${PS5_LINK_EXTRA:-} -o "$work/link/llvm-pie.elf"'
+    if hook not in text:
+        script.write_text(text.replace('-e _start -o "$work/link/llvm-pie.elf"', hook))
+    order = os.environ.get("PS5_ORDER", "")
+    extra = f"--symbol-ordering-file={Path(order).resolve()} --no-warn-symbol-ordering" if order else ""
+    if order:
+        print(f"symbol order: {order}")
     # LC_ALL=C: link-title.sh hands the linker the SDK's stubs as a "*.so" glob, and the first stub that defines a
     # name binds it. In a UTF-8 locale (macOS) the glob sorts libkernel_stub_weak.so (soname libkernel_web.sprx)
     # before libkernel.so, so the kernel's names bound to libkernel_web, which gives a title nothing: the first
     # malloc jumped to address 0 (sceKernelReserveVirtualRange null, CE-108255-1 at the first console boot)
     with log.open("w") as stream:
         result = subprocess.run(["bash", str(TITLE / "ps5/tools/link-title.sh"), str(work), str(vulkan), str(sdk),
-                                 str(aggregate)], env=dict(env, RADV_ARCHIVE=str(stack.RADV_ARCHIVE),
+                                 str(aggregate)], env=dict(env, RADV_ARCHIVE=str(stack.RADV_ARCHIVE), PS5_LINK_EXTRA=extra,
                                                            PS5_CLANG=str(stack.CLANG_WRAPPER), LC_ALL="C"),
                                 stdout=stream, stderr=subprocess.STDOUT, check=False)
     print(f"title link log: {log}")
