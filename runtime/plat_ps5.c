@@ -305,7 +305,7 @@ static u64 pin_lookup(const char* env, const char* key){
   size_t n=strlen(key);
   for(const char* p=s; *p; ){
     if(!strncmp(p,key,n) && p[n]==':') return strtoull(p+n+1,NULL,0);
-    p=strchr(p,','); if(!p) break; p++; }
+    p+=strcspn(p,",;"); if(!*p) break; p++; }   /* ',' or ';' between entries (session.py splits a run's settings on ',') */
   return 0; }
 void plat_pin(int role, u64 guest_id){
   static const char* const names[]={"main","guest","xlate","gpu"};
