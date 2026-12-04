@@ -11,6 +11,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+// The most translation workers (NXRT_VK_PARALLEL, NXRT_VK_SPLIT_WAYS): one replay copy each (vk_replay_select.c), with its own recording slot (vk_submit.c),
+// memory tables (vk_mem.c) and fence list (gfx_vk.c), chosen by swr_tls.vkr
+enum { VKR_COPIES = 4 };
 
 #ifdef __cplusplus
 extern "C" {

@@ -1,5 +1,5 @@
-// The replay's copies (NXRT_VK_PARALLEL, vk_replay_select.c): vk_replay.c is compiled once as copy 0 and again as copy 1 (vk_replay_1.c), each with all
-// of its file-scope state its own, so two translation workers can each replay a submission. Included first by vk_replay.c: every name the replay
+// The replay's copies (NXRT_VK_PARALLEL, vk_replay_select.c): vk_replay.c is compiled once as copy 0 and again as copies 1 to 3 (vk_replay_1.c ..
+// vk_replay_3.c), each with all of its file-scope state its own, so up to four translation workers can each replay a submission. Included first by vk_replay.c: every name the replay
 // exports becomes its copy's own; the rest of the backend calls the vkr_* of vk_replay.h, which vk_replay_select.c sends to the calling worker's copy
 #pragma once
 #ifndef VKR_INSTANCE
@@ -7,8 +7,12 @@
 #endif
 #if VKR_INSTANCE == 0
 #define VKR_N(n) vkr0_##n
-#else
+#elif VKR_INSTANCE == 1
 #define VKR_N(n) vkr1_##n
+#elif VKR_INSTANCE == 2
+#define VKR_N(n) vkr2_##n
+#else
+#define VKR_N(n) vkr3_##n
 #endif
 #define vkr_init VKR_N(init)
 #define vkr_shutdown VKR_N(shutdown)

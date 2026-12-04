@@ -271,7 +271,7 @@ void vkm_budget_take(uint64_t n) { g_budget_used += n; }
 // ---------- Pools ----------
 static int pool_cmp(const void *a, const void *b) { uintptr_t x = (*(pool_t_ *const *)a)->lo, y = (*(pool_t_ *const *)b)->lo; return x < y ? -1 : x > y; }
 typedef struct { pool_t_ *pool; uintptr_t next_start; uint64_t seq; uint32_t generation; } pool_route;
-static pool_route g_pool_route_c[2][256];   // only the replay threads populate these, each its own (swr_tls.vkr: the replay copy, NXRT_VK_PARALLEL)
+static pool_route g_pool_route_c[VKR_COPIES][256];   // only the replay threads populate these, each its own (swr_tls.vkr: the replay copy, NXRT_VK_PARALLEL)
 static inline int route_matches(const pool_route *route, uintptr_t a, uint64_t len, uint32_t generation) {
     // A cached winner applies only up to the next start. In an overlap, a later pool can otherwise win the same lookup.
     return route->generation == generation && route->pool && a >= route->pool->lo && a < route->next_start &&
@@ -679,7 +679,7 @@ static uint64_t pool_sync(pool_t_ *p, uint64_t p0, uint64_t p1, VkCommandBuffer 
 // used again (thousands of descriptor sets bind the same few) skips the pool lookup and its lock: gamectl set use_fast 0 (NXRT_VK_USE_FAST=0) looks them up every time
 // NXRT_VK_SEEN_BITS controls the table size (2^13 by default).
 typedef struct { uint64_t addr, len, gen; uint32_t ep, pgen; VkBuffer buf; VkDeviceSize off; pool_t_ *pool; } seen_t;   // pool: whose pages to look at when guest memory has changed since
-static seen_t *g_seen_c[2]; static unsigned g_seen_mask;   // per replay copy, as g_pool_route_c
+static seen_t *g_seen_c[VKR_COPIES]; static unsigned g_seen_mask;   // per replay copy, as g_pool_route_c
 static int g_use_fast = -1;
 static uint64_t s_use_hit, s_use_calls, s_use_synced, s_use_keymiss;   // the recording thread's vkm_use calls, fast-path hits, those that ran pool_sync, and those whose slot held another range
 void vkm_use_counts(uint64_t *calls, uint64_t *hits, uint64_t *synced) { *calls = s_use_calls; *hits = s_use_hit; *synced = s_use_synced; }
@@ -721,7 +721,7 @@ static int vkm_use_(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *of
             return 1;
         }
     }
-    const int c = swr_tls_get()->vkr & 1; seen_t *const g_seen = g_seen_c[c];   // (vkm_init made both)
+    const int c = swr_tls_get()->vkr; seen_t *const g_seen = g_seen_c[c];   // (vkm_init made every copy's)
     s_use_calls++;
     unsigned h = (unsigned)((((addr >> 4) * 0x9E3779B97F4A7C15ull) ^ (len * 0x85EBCA6Bull)) >> 32) & g_seen_mask;
     if (g_seen[h].addr != addr || g_seen[h].len != len) s_use_keymiss++;
@@ -885,10 +885,10 @@ typedef struct { uint64_t addr, len; VkBuffer buf; vk_alloc mem; const uint8_t *
 // memory, so what the CPU wrote in the same range while the GPU worked stays (nxnative's unified memory has no such copy; Eden's buffer cache keeps the same two apart by the byte)
 enum { WR_SIZE = 256u << 20 };
 // The host ring, one per replay copy (NXRT_VK_PARALLEL, vk_replay_select.c): a ring's head belongs to one recording thread and its landings run in the
-// order its room was taken, which two workers committing in turn would not keep in one ring. Recording uses the calling thread's (the names below);
+// order its room was taken, which workers committing in turn would not keep in one ring. Recording uses the calling thread's (the names below);
 // a landing uses its record's (w->copy)
-static VkBuffer g_wr_c[2]; static vk_alloc g_wr_mem_c[2]; static wring_t g_ring_c[2] = {{WR_SIZE}, {WR_SIZE}}; static int g_wr_state_c[2];
-static inline int wcopy(void) { return swr_tls_get()->vkr & 1; }
+static VkBuffer g_wr_c[VKR_COPIES]; static vk_alloc g_wr_mem_c[VKR_COPIES]; static wring_t g_ring_c[VKR_COPIES] = {{WR_SIZE}, {WR_SIZE}, {WR_SIZE}, {WR_SIZE}}; static int g_wr_state_c[VKR_COPIES];
+static inline int wcopy(void) { return swr_tls_get()->vkr; }
 #define g_wr (g_wr_c[wcopy()])
 #define g_wr_mem (g_wr_mem_c[wcopy()])
 #define g_ring (g_ring_c[wcopy()])
@@ -1310,7 +1310,7 @@ int vkm_init(void) {
     InitializeSRWLock(&g_st.lk);
     {   g_use_fast = vkc_int("use_fast", 1);
         int bits = vkc_int("seen_bits", 13); if (bits < 13) bits = 13; if (bits > 20) bits = 20;   // 16 measured: fewer slot misses (14.6k -> 8.2k a frame) but no faster (the table leaves the cache)
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < VKR_COPIES; c++) {
             g_seen_c[c] = calloc((size_t)1 << bits, sizeof *g_seen_c[c]); g_seen_mask = (1u << bits) - 1;
             if (!g_seen_c[c]) { bits = 13; g_seen_c[c] = calloc(8192, sizeof *g_seen_c[c]); g_seen_mask = 8191; }
             if (!g_seen_c[c]) abort(); } }

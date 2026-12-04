@@ -14,7 +14,7 @@ enum { S_FREE, S_RECORDING, S_PENDING, S_SUBMITTED, S_PARKED };   // S_PARKED: r
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; void (*fn)(void *); void *arg; } post_t;
 typedef struct {
     int state;
-    VkCommandPool pool, up_pool; VkCommandBuffer up, main;   // up from its own pool: the other worker may record into it (vks_upload_cb) while this slot's records main
+    VkCommandPool pool, up_pool; VkCommandBuffer up, main;   // up from its own pool: a later worker may record into it (vks_upload_cb) while this slot's records main
     int up_used;
     int deferred; _Atomic int recorded;   // vk_defer.c records its commands; recorded: the recorder has ended its buffers (only then may it go to the queue)
     uint64_t value, t_commit, t_submit;   // t_submit: handed to the queue (SWR_TRACE)
@@ -27,15 +27,15 @@ typedef struct {
 
 static slot_t g_slot[NSLOT];
 static int g_order[NSLOT], g_norder;        // committed slots (pending, then submitted), in value order
-// The NVN submission each replay copy is recording (vk_replay_select.c: copy 1 is the second translation worker's, NXRT_VK_PARALLEL), and the thread
+// The NVN submission each replay copy is recording (vk_replay_select.c: copy k is translation worker k's, NXRT_VK_PARALLEL), and the thread
 // recording it (M6 phase B: another thread's uploads go to a one-shot of its own, not into this slot). A thread works with its own copy's (swr_tls.vkr)
-static int g_cur[2] = {-1, -1};
-static DWORD g_cur_tid[2];
-static inline int ci(void) { return swr_tls_get()->vkr & 1; }
+static int g_cur[VKR_COPIES] = {-1, -1, -1, -1};
+static DWORD g_cur_tid[VKR_COPIES];
+static inline int ci(void) { return swr_tls_get()->vkr; }
 // Ordered commits (NXRT_VK_PARALLEL): a worker's submission carries a ticket (vks_order) and commits only when every earlier ticket has, so timeline
 // values keep the submissions' order; it splits (vks_split) only while it is the oldest. Ticket 0: no order asked (one worker)
-static uint64_t g_ticket[2], g_commit_next = 1;
-static void (*g_on_commit[2])(void *, uint64_t); static void *g_on_arg[2];   // vks_on_commit: called with the value once the submission is committed
+static uint64_t g_ticket[VKR_COPIES], g_commit_next = 1;
+static void (*g_on_commit[VKR_COPIES])(void *, uint64_t); static void *g_on_arg[VKR_COPIES];   // vks_on_commit: called with the value once the submission is committed
 static SRWLOCK g_lk = SRWLOCK_INIT;         // slots, order, value assignment
 static CONDITION_VARIABLE g_cv = CONDITION_VARIABLE_INIT;   // a slot freed / a value completed
 static CONDITION_VARIABLE g_submit_cv = CONDITION_VARIABLE_INIT;
@@ -242,7 +242,7 @@ void vks_shutdown(void) {
     if (g_submit_thread) { WaitForSingleObject(g_submit_thread, 5000); CloseHandle(g_submit_thread); g_submit_thread = NULL; }
     WaitForSingleObject(g_thread, 5000); CloseHandle(g_thread); g_thread = NULL;
     for (int i = 0; i < NSLOT; i++) { if (g_slot[i].pool) vkDestroyCommandPool(g_vk.dev, g_slot[i].pool, NULL); if (g_slot[i].up_pool) vkDestroyCommandPool(g_vk.dev, g_slot[i].up_pool, NULL); free(g_slot[i].posts.v); memset(&g_slot[i], 0, sizeof g_slot[i]); }
-    g_norder = 0; g_cur[0] = g_cur[1] = -1;
+    g_norder = 0; for (int k = 0; k < VKR_COPIES; k++) g_cur[k] = -1;
 }
 
 void vks_begin(void) {
@@ -270,21 +270,24 @@ uint64_t vks_recording_seq_here(void) { int c = ci(); return cur_here_c(c) ? g_s
 uint64_t vks_recording_seq_of(int c) { return cur_here_c(c) ? g_slot[g_cur[c]].take_seq : 0; }   // vks_recording_seq_here with the caller's copy known (vk_mem.c)
 int vks_recording(void) { return g_cur[ci()] >= 0; }
 VkCommandBuffer vks_cb(void) { int k = g_cur[ci()]; return k >= 0 ? g_slot[k].main : VK_NULL_HANDLE; }
-// Uploads with two workers (NXRT_VK_PARALLEL). The "already uploaded" stamps of pool pages and textures are shared, the upload command buffers are
-// not: worker 1 stamping a page in its own buffer, which runs after all of worker 0's submission, left worker 0's draws (which then saw the page
-// clean) reading it before its upload. While the submission right before worker 1's (its ticket - 1, the first half of a split or the one worker 1
-// walked over) is still being recorded by worker 0, worker 1's uploads go into that slot's upload buffer, which runs before both. g_up_lk is held
-// from vks_upload_cb to vks_upload_done (recursively per worker: an upload may call another), so the two never record into one buffer at once,
-// and a commit (vks_commit, vks_split) takes it so no buffer is submitted while the other worker records into it. Lock order: a caller's own
-// table lock, then g_up_lk, then g_lk
+// Uploads with several workers (NXRT_VK_PARALLEL). The "already uploaded" stamps of pool pages and textures are shared, the upload command buffers
+// are not: worker 1 stamping a page in its own buffer, which runs after all of worker 0's submission, left worker 0's draws (which then saw the page
+// clean) reading it before its upload. While a submission with an earlier ticket (an earlier piece of a split, or the one worker 1 walked over) is
+// still being recorded, a later worker's uploads go into the upload buffer of the earliest of them, which runs before all of them: every draw that
+// may see the stamp then comes after the upload. A worker begins only once every earlier ticket's submission has (hle_nvn.c wait_begun), so none
+// of them can open after the upload went elsewhere. g_up_lk is held from vks_upload_cb to vks_upload_done (recursively per worker: an upload may
+// call another), so no two record into one buffer at once, and a commit (vks_commit, vks_split) takes it so no buffer is submitted while another
+// worker records into it. Lock order: a caller's own table lock, then g_up_lk, then g_lk
 static SRWLOCK g_up_lk = SRWLOCK_INIT; static __thread int g_up_depth;   // depth per thread (a thread other than the workers shares copy 0's index)
 static void up_lock(int c) { (void)c; if (!g_up_depth++) AcquireSRWLockExclusive(&g_up_lk); }
 static void up_unlock(int c) { (void)c; if (g_up_depth > 0 && !--g_up_depth) ReleaseSRWLockExclusive(&g_up_lk); }
 VkCommandBuffer vks_upload_cb(void) {
     int c = ci(); up_lock(c);
     int u = c;
-    if (c == 1 && g_ticket[1] && g_ticket[0] && g_ticket[0] < g_ticket[1] && g_cur[0] >= 0) u = 0;   // an earlier submission of worker 0's still open: ours run after it
-    else if (!cur_here_c(c)) { up_unlock(c); return VK_NULL_HANDLE; }
+    if (c && g_ticket[c])   // the earliest submission with an earlier ticket still open: ours run after it (an earlier ticket is always a lower worker's: hle_nvn.c post_pieces; the
+                            // later workers' g_cur and g_ticket are not read, they change without g_up_lk)
+        for (int j = 0; j < c; j++) if (g_cur[j] >= 0 && g_ticket[j] && g_ticket[j] < g_ticket[c] && (u == c || g_ticket[j] < g_ticket[u])) u = j;
+    if (u == c && !cur_here_c(c)) { up_unlock(c); return VK_NULL_HANDLE; }
     g_slot[g_cur[u]].up_used = 1; return g_slot[g_cur[u]].up;
 }
 void vks_upload_done(void) { up_unlock(ci()); }
@@ -345,7 +348,7 @@ static uint64_t commit_locked(int i) {
 void vks_split(void) {
     extern int g_vkm_same_epoch;
     int c = ci();
-    up_lock(c);   // (no upload of the other worker going into this slot meanwhile)
+    up_lock(c);   // (no upload of a later worker going into this slot meanwhile)
     AcquireSRWLockExclusive(&g_lk);
     if (g_cur[c] >= 0 && (!g_ticket[c] || g_ticket[c] == g_commit_next)) {   // a worker not yet the oldest keeps recording into its slot (vks_may_split)
         g_vkm_same_epoch = 1; commit_locked(g_cur[c]); g_vkm_same_epoch = 0; flush_locked(); g_cur[c] = slot_take(); g_cur_tid[c] = GetCurrentThreadId();
@@ -359,7 +362,7 @@ void vks_split(void) {
 uint64_t vks_commit(void) {
     int c = ci();
     struct { void (*fn)(void *, uint64_t); void *arg; uint64_t v; } run[NSLOT + 1]; int nrun = 0;
-    up_lock(c);   // (vks_upload_cb: the other worker may be recording into this slot's upload buffer)
+    up_lock(c);   // (vks_upload_cb: a later worker may be recording into this slot's upload buffer)
     AcquireSRWLockExclusive(&g_lk);
     void (*fn)(void *, uint64_t) = g_on_commit[c]; void *arg = g_on_arg[c]; g_on_commit[c] = NULL; g_on_arg[c] = NULL;
     if (g_cur[c] < 0) { ReleaseSRWLockExclusive(&g_lk); up_unlock(c); VKRED("commit without a submission"); uint64_t v = atomic_load(&g_vk.tl_assigned); if (fn) fn(arg, v); return v; }

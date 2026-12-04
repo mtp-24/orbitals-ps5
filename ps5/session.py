@@ -1,7 +1,7 @@
 """A whole benchmark session on the console, hands off: deploy once, then one bench run per setting, each run's log and profile windows
 downloaded before the next start, and the console's Orbitals.ini and Orbitals.env put back as they were at the end (also after a failure).
 
-  session.py NAME [--no-deploy] [--eboot PATH] [--ini KEY=VAL,KEY=VAL] RUN [RUN ...]
+  session.py NAME [--no-deploy] [--eboot PATH] [--ini KEY=VAL,KEY=VAL] [--fetch FILE,FILE] RUN [RUN ...]
   RUN: LABEL or LABEL:KEY=VAL,KEY=VAL  (Orbitals.env lines for that run, beside the driver's own, as bench.py env writes them)
 
   session.py acq --ini display_resolution=0,scene_resolution=0,ue_fps=60,profile=1 \\
@@ -41,6 +41,7 @@ def main():
     ap.add_argument('name'); ap.add_argument('runs', nargs='+')
     ap.add_argument('--ini', default='', help='KEY=VAL,KEY=VAL set in the console\'s Orbitals.ini for the session')
     ap.add_argument('--no-deploy', action='store_true')
+    ap.add_argument('--fetch', default='', help='FILE,FILE in the console folder a run writes (timeline.txt): deleted before each run, downloaded after it')
     ap.add_argument('--eboot', default=str(drive.ROOT / 'build/ps5/title/dist/PPSA99300/eboot.bin'))
     ap.add_argument('--console', default=None)
     a = ap.parse_args()
@@ -63,6 +64,8 @@ def main():
         for i, (label, env) in enumerate(runs):
             print(f'\n== {label}: env {env or "(the driver\'s lines only)"}', flush=True)
             c.write(f'{drive.DIR}/Orbitals.env', '\n'.join(bench.BASE + env) + '\n')
+            fetch = [n for n in a.fetch.split(',') if n]
+            for n in fetch: c.delete(f'{drive.DIR}/{n}')   # (the title is stopped: a run writes them anew)
             old = listing(c)
             if i == 0 and not a.no_deploy: bench.deploy(c, a.eboot)
             else: restart(c)
@@ -73,6 +76,9 @@ def main():
             finally:   # the title stopped before listing: its windows stop coming, so none lands in the next run's folder; a failed run's log kept too
                 print('stop:', drive.relay(c, 'stop').get('ok'), flush=True)
                 c.download(drive.LOG, d)
+                for n in fetch:
+                    if c.stat(f'{drive.DIR}/{n}'): c.download(f'{drive.DIR}/{n}', d)
+                    else: print(f'{label}: no {n} on the console', flush=True)
             new = [n for n, when in listing(c).items() if old.get(n) != when]
             for n in sorted(new): c.download(f'{drive.DIR}/{n}', d)
             print(f'{label}: {len(new)} profile windows and the log in {d}', flush=True)

@@ -40,8 +40,11 @@ void vkr_gputime_next(void);                  // DM_CTL gputime: the next frame 
 void vkr_passdump_next(long n);              // DM_CTL passdump: the next n frames as NXRT_VK_PASSDUMP logs them; any thread
 void vkr_rawdump(const uint64_t *ser, int n, long frames);   // gamectl rawdump: these images at the end of each of the next frames
 void vkr_texdump_next(void);
-// NXRT_VK_PARALLEL (vk_replay_select.c): the replay's second copy is up; a queue's state copied between copies; a copy's state advanced over a
-// submission's command lists without translating them (the second worker's starting state)
+// NXRT_VK_PARALLEL (vk_replay_select.c): how many of the replay's copies are up (0: one worker; else 2 to VKR_COPIES, one per translation worker);
+// a queue's state copied between copies; a copy's state advanced over a submission's command lists without translating them (a later worker's starting state)
+// The counters of a copy's periodic lines (vk_replay.c vkr_frame); vkr_copy_counts: copy k's, with its vkr_stats
+typedef struct { uint64_t gpu_ns, gpu_subs, n_bview, n_ds_set, n_ds_skip, n_set_reused, n_dup_set_binds, exec_cyc, exec_ns, rt_unbind_kept, rt_unbind_real; } vkr_counts_t;
+void vkr_copy_counts(int k, vkr_counts_t *c, vkr_stats_t *s);
 int vkr_parallel_ready(void);
 void vkr_state_copy(int from, int to, uint64_t serial);
 void vkr_state_walk_on(int copy, uint64_t serial, const uint64_t *h, int n, const void *stop);
