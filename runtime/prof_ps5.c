@@ -220,7 +220,7 @@ void plat_prof_start(int boot){
   kfn_init();
   if(g_cnt_on) g_hotpc=calloc(HOTPC,sizeof *g_hotpc);
   if(g_cnt_on){ extern int scePthreadGetaffinity(pthread_t, unsigned long long*); unsigned long long m=0;
-    int r=scePthreadGetaffinity(pthread_self(),&m); fprintf(stderr,"counters on (NXRT_COUNT): this thread's CPU mask %#llx (%d)\n",m,r); }
+    int r=scePthreadGetaffinity(pthread_self(),&m); LOG("counters on (NXRT_COUNT): this thread's CPU mask %#llx (%d)\n",m,r); }
   pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a,256*1024);
   if(pthread_create(&t,&a,prof_thread,NULL)==0) pthread_detach(t);
   pthread_attr_destroy(&a); }
