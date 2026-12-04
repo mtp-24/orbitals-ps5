@@ -10,7 +10,7 @@ enum {
     TL_OP_BEGIN,     // worker 0 takes an op. a: seq  b: kind (1 submit, 2 present)  c: lists it translates (fewer when split)
     TL_OP_END,       // a: seq  b: kind
     TL_SPLIT,        // a: seq  b: draws and dispatches in all  c: before the cut (0: not split)
-    TL_W1_BEGIN,     // worker 1 takes a split's second half. a: seq
+    TL_W1_BEGIN,     // a worker k >= 1 takes a piece of a split. a: seq, b: k
     TL_W1_WALKED,    // a: seq (its state walk over the first half is done)
     TL_W1_END,       // a: seq
     TL_DONE,         // an op counts as done. a: seq  b: timeline value

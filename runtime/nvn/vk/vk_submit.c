@@ -284,8 +284,9 @@ static void up_unlock(int c) { (void)c; if (g_up_depth > 0 && !--g_up_depth) Rel
 VkCommandBuffer vks_upload_cb(void) {
     int c = ci(); up_lock(c);
     int u = c;
-    if (c && g_ticket[c])   // the earliest submission with an earlier ticket still open: ours run after it
-        for (int j = 0; j < VKR_COPIES; j++) if (j != c && g_cur[j] >= 0 && g_ticket[j] && g_ticket[j] < g_ticket[c] && (u == c || g_ticket[j] < g_ticket[u])) u = j;
+    if (c && g_ticket[c])   // the earliest submission with an earlier ticket still open: ours run after it (an earlier ticket is always a lower worker's: hle_nvn.c post_pieces; the
+                            // later workers' g_cur and g_ticket are not read, they change without g_up_lk)
+        for (int j = 0; j < c; j++) if (g_cur[j] >= 0 && g_ticket[j] && g_ticket[j] < g_ticket[c] && (u == c || g_ticket[j] < g_ticket[u])) u = j;
     if (u == c && !cur_here_c(c)) { up_unlock(c); return VK_NULL_HANDLE; }
     g_slot[g_cur[u]].up_used = 1; return g_slot[g_cur[u]].up;
 }

@@ -45,7 +45,7 @@ static inline const vkr_copy_t *mine(void) { return &g_copy[g_up ? swr_tls_get()
 int vkr_init(void) {
     if (vkr0_init()) return -1;
     int n = vkc_int("parallel", 0) != 0 ? vkc_int("split_ways", 2) : 0;
-    if (n && n < 2) n = 2;
+    if (vkc_int("parallel", 0) != 0 && n < 2) { VKRED("NXRT_VK_SPLIT_WAYS=%d: two workers", n); n = 2; }
     if (n > VKR_COPIES) n = VKR_COPIES;
     { int vkm_parallel_ok(void); if (n && !vkm_parallel_ok()) { VKRED("parallel translation is off: NXRT_VK_WB_BASE_DEVICE's ring has one recording thread"); n = 0; } }
     int k = 1; for (; k < n; k++) if (g_copy[k].init()) break;

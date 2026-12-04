@@ -79,7 +79,7 @@ int main(void) {
             for (int k = 0; k < m; k++) {
                 int order = cl[k] >= pl && cc[k] != pp && cb[k] > prev;   // walk order: lists rising, draws rising (a list's records jump between buffers, so not by address)
                 int lk = -1; uint32_t bk = 0, tk = 0; const void *at = ref_split_pick_at(h, n, cb[k], &lk, &tk, &bk);
-                if (!order || cb[k] - prev < min || !at || bk != cb[k]) {
+                if (!order || cb[k] - prev < min || !at || bk != cb[k] || at != cc[k] || lk != cl[k]) {
                     if (bad++ < 10) printf("round %d ways %d cut %d of %d: list %d before %u (previous %u, min %u), in order %d; two ways aimed at it: %p before %u\n", it, ways, k, m, cl[k], cb[k], prev, min, order, at, bk); }
                 prev = cb[k]; pl = cl[k]; pp = cc[k];
             }

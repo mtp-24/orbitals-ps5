@@ -885,7 +885,7 @@ typedef struct { uint64_t addr, len; VkBuffer buf; vk_alloc mem; const uint8_t *
 // memory, so what the CPU wrote in the same range while the GPU worked stays (nxnative's unified memory has no such copy; Eden's buffer cache keeps the same two apart by the byte)
 enum { WR_SIZE = 256u << 20 };
 // The host ring, one per replay copy (NXRT_VK_PARALLEL, vk_replay_select.c): a ring's head belongs to one recording thread and its landings run in the
-// order its room was taken, which two workers committing in turn would not keep in one ring. Recording uses the calling thread's (the names below);
+// order its room was taken, which workers committing in turn would not keep in one ring. Recording uses the calling thread's (the names below);
 // a landing uses its record's (w->copy)
 static VkBuffer g_wr_c[VKR_COPIES]; static vk_alloc g_wr_mem_c[VKR_COPIES]; static wring_t g_ring_c[VKR_COPIES] = {{WR_SIZE}, {WR_SIZE}, {WR_SIZE}, {WR_SIZE}}; static int g_wr_state_c[VKR_COPIES];
 static inline int wcopy(void) { return swr_tls_get()->vkr; }

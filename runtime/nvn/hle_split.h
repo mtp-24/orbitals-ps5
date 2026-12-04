@@ -1,11 +1,11 @@
 // The cut of a submission between the two translation workers (NXRT_VK_SPLIT=1): included by hle_nvn.c after SPLIT_MIN, and by
 // tests/test_split_pick.c, which checks the one-walk pick against the two walks on random record streams
 #pragma once
-// What a cut must not separate, as the walk meets it (any depth): a render condition in force (worker 1 starts with none: vkr_sub_begin), and GPU
+// What a cut must not separate, as the walk meets it (any depth): a render condition in force (a later worker starts with none: vkr_sub_begin), and GPU
 // events: each copy predicts the values its own signals leave (vk_replay.c g_evp), so a submission with any wait is not split, and no cut comes before
 // a signal (worker 0's copy, which translates what follows, would not know it). Draw and dispatch counts weigh the halves
 // Also: a render condition after the cut reading a counter reported before it (the report lands at completion; serial replay knows it is pending,
-// rc_note, worker 1 does not). Records are counted (rec) to place them; final_cond is the last condition of the whole submission (the first pass).
+// rc_note, a later worker does not). Records are counted (rec) to place them; final_cond is the last condition of the whole submission (the first pass).
 // Occlusion counting needs no rule: both copies add to one sum on the completion thread (vk_replay.c g_vis_acc), and the state walk sets vis_on
 // A cut candidate of the one-pass walk (split_pick): what the second walk's test needs of it, kept until the walk's end gives final_cond and final_signal
 typedef struct { const uint8_t *p; uint64_t rec, first_report; uint32_t draws; int list; } split_cand;
@@ -48,7 +48,7 @@ static int split_count(const uint8_t *p, int depth, uint64_t *budget, uint32_t *
         p += h.size;
     }
 }
-// The cut of a submission's lists: the record worker 1 starts at and the list it is in; NULL when it is too small or has no cut near the middle.
+// The cut of a submission's lists: the record the second piece starts at and the list it is in; NULL when it is too small or has no cut near the middle.
 // Two walks: the first for the totals (draws, the last condition and signal), the second to pick with them
 static const void *split_pick2(const uint64_t *h, int n, int *list, uint32_t *total, uint32_t *before) {
     uint32_t draws = 0, at = 0; const uint8_t *cut = NULL; int cl = 0; uint64_t budget = 1u << 24; split_state ss = {0};

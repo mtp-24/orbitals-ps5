@@ -54,9 +54,9 @@ def analyse(ev):
         elif ty == T['OP_BEGIN']: s = sub(a); s.begin = t; s.kind = b; w0_thread = th
         elif ty == T['OP_END']: sub(a).end = t
         elif ty == T['SPLIT']: s = sub(a); s.total = b; s.before = c
-        elif ty == T['W1_BEGIN']: sub(a).w1b = t
-        elif ty == T['W1_WALKED']: sub(a).w1w = t
-        elif ty == T['W1_END']: sub(a).w1e = t
+        elif ty == T['W1_BEGIN']: s = sub(a); s.w1b = t if s.w1b is None else min(s.w1b, t); s.pieces = getattr(s, 'pieces', 0) + 1   # b: the worker (several with NXRT_VK_SPLIT_WAYS > 2)
+        elif ty == T['W1_WALKED']: s = sub(a); s.w1w = t if s.w1w is None else max(s.w1w, t)
+        elif ty == T['W1_END']: s = sub(a); s.w1e = t if s.w1e is None else max(s.w1e, t)
         elif ty == T['DONE']: sub(a).done = t
         elif ty == T['BEGINREC']: begun[a] = t
         elif ty == T['ENDREC']:
