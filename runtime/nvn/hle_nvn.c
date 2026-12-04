@@ -1440,7 +1440,7 @@ static void par_state_lock(int on, uint64_t serial) {   // serial: the queue bei
 static int par_busy(void) { for (int k = 1; k < g_nw; k++) if (g_wk[k].busy) return 1; return 0; }   // under g_aq_mu
 // ---------- One submission split among the workers (NXRT_VK_SPLIT=1, with NXRT_VK_PARALLEL=1) ----------
 // The two big submissions of a co-op frame arrive about a translation apart, so whole submissions never overlap. A submission of at least
-// SPLIT_MIN draws is cut at target changes (OP_SET_RT at the level of its lists) into as many pieces as there are workers (NXRT_VK_SPLIT_WAYS, 2 by
+// NXRT_VK_SPLIT_MIN draws (600) is cut at target changes (OP_SET_RT at the level of its lists) into as many pieces as there are workers (NXRT_VK_SPLIT_WAYS, 4 by
 // default; fewer when the cuts are not there), of about equal draws: worker 0 translates up to the first cut; worker k starts from the submission's
 // starting state, walks the records before its cut for their effect on the state, and translates from its cut to the next (the last: to the end).
 // The pieces commit in ticket order; the op is done when the last has committed. A cut at a target change ends no pass that would have gone on
@@ -1449,7 +1449,7 @@ enum { SPLIT_MIN = 1200 };
 // With splits on, the other workers only ever translate pieces of a split: whole submissions after worker 0's (the experiment before, no gain) would carry
 // GPU events and parked slots across the copies
 static int split_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_SPLIT"); v = e && atoi(e) > 0; } return v; }
-static int split_min(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_SPLIT_MIN"); v = e && atoi(e) > 0 ? atoi(e) : SPLIT_MIN; } return v; }   // the smallest submission split (draws and dispatches)
+static int split_min(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_SPLIT_MIN"); v = e && atoi(e) > 0 ? atoi(e) : 600; } return v; }   // the smallest submission split (draws and dispatches); 600 since session ways2 (SPLIT_MIN: the old 1200)
 #define SPLIT_MIN_NOW ((uint32_t)split_min())
 #include "hle_split.h"   // split_pick_n: where a submission is cut
 // Worker k's piece (k >= 1), under g_aq_mu: it walks hw (lists up to the one with its cut, to wstop), then translates h (its cut, then the lists after it

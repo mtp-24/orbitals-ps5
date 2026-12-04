@@ -1,5 +1,5 @@
 // The replay's public calls (vk_replay.h), sent to a copy of the replay (vk_replay_inst.h). Copy 0 is the replay as it always was; copies 1 to 3 exist for
-// the other translation workers (NXRT_VK_PARALLEL=1; NXRT_VK_SPLIT_WAYS of them in all, 2 by default): each worker thread says which copy it uses
+// the other translation workers (NXRT_VK_PARALLEL=1; NXRT_VK_SPLIT_WAYS of them in all, 4 by default: session ways2, 2026-12-04): each worker thread says which copy it uses
 // (swr_tls.vkr), every other thread uses copy 0. Calls that
 // carry a submission's work go to the calling thread's copy; settings and per-frame or per-object housekeeping go to every copy in use; the debug
 // dumps stay with copy 0 (the parallel mode is off while they are on)
@@ -44,7 +44,7 @@ static inline const vkr_copy_t *mine(void) { return &g_copy[g_up ? swr_tls_get()
 
 int vkr_init(void) {
     if (vkr0_init()) return -1;
-    int n = vkc_int("parallel", 0) != 0 ? vkc_int("split_ways", 2) : 0;
+    int n = vkc_int("parallel", 0) != 0 ? vkc_int("split_ways", 4) : 0;
     if (vkc_int("parallel", 0) != 0 && n < 2) { VKRED("NXRT_VK_SPLIT_WAYS=%d: two workers", n); n = 2; }
     if (n > VKR_COPIES) n = VKR_COPIES;
     { int vkm_parallel_ok(void); if (n && !vkm_parallel_ok()) { VKRED("parallel translation is off: NXRT_VK_WB_BASE_DEVICE's ring has one recording thread"); n = 0; } }
