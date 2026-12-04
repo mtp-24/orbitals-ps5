@@ -80,6 +80,15 @@ def deploy(c, eboot):
     if r.get('size') != size or r.get('crc32') != crc:
         sys.exit(f'upload of {eboot}: the console has {r.get("size")} bytes crc32 {r.get("crc32")}, here {size} crc32 {crc} (the title was not started)')
     print(f'uploaded {eboot} ({size >> 20} MB, crc32 checked)', flush=True)
+    # param.json beside the eboot (attribute3 asks for 120 Hz and VRR): the console reads it when the folder is registered,
+    # so a changed one takes effect only after Register in ps5upload
+    param = os.path.join(os.path.dirname(eboot), 'sce_sys', 'param.json')
+    if os.path.isfile(param):
+        pdest = f'/data/homebrew/{drive.TITLE}/sce_sys/param.json'
+        new = open(param, 'rb').read()
+        if c.read(pdest) != new:
+            c.write(pdest, new)
+            print(f'param.json changed on the console: register {drive.TITLE} again in ps5upload for it to take effect', flush=True)
     r = drive.relay(c, 'launch'); print('launch:', r.get('ok'), r.get('error', ''), flush=True)
 
 
