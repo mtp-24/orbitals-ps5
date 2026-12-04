@@ -1,8 +1,11 @@
 # The default PGO profile (orbitals.profdata)
 
 `ps5/build_title.py` builds the runtime and the lifted code with `orbitals.profdata` unless `PS5_PGO_USE` names another
-profile or is `off`. It holds counts for the 3,000 hottest lifted functions in two-player gameplay. On 5 December it gave
-+1.2 fps moving (47.3 to 48.5, session pgo2, A-B-A-B against the same commit built with `PS5_PGO_USE=off`).
+profile or is `off`. It holds counts for every lifted function the co-op gameplay profile sampled (9,417; the list asks for
+12,000), made from the lifter of 5 December (the SIMD forms inlined in `acb17fd`). Gains, moving fps:
+- 5 December, 3,000 hottest functions: +1.2 (47.3 to 48.5, session pgo2, A-B-A-B against the same commit with `PS5_PGO_USE=off`).
+- 5 December, all 9,417 sampled functions, made from the new lifter's code: +0.6 over the old profile on that code (48.65 to
+  49.25, session pgo4, B-C-B-C).
 
 A function that changed since the profile was made builds as if there were no profile, because clang skips a function
 whose shape no longer matches. Make a new profile after the lifter or the generated code changes.
@@ -14,7 +17,7 @@ whose shape no longer matches. Make a new profile after the lifter or the genera
 
        python3.14 ps5/session.py hot --ini display_resolution=0,scene_resolution=0,ue_fps=60,profile=1 count:NXRT_COUNT=1
        /opt/homebrew/opt/llvm@22/bin/llvm-nm -n --defined-only build/ps5/link/link/llvm-pie.elf > syms.txt   # that build, before building again
-       python3.14 ps5/order_file.py syms.txt build/ps5/runs/hot/count/hotpc-*.txt -o build/ps5/order/order.txt --pgo-list 3000
+       python3.14 ps5/order_file.py syms.txt build/ps5/runs/hot/count/hotpc-*.txt -o build/ps5/order/order.txt --pgo-list 12000
 
    `--pgo-list` writes `order.txt.pgo-list` with each function `F_x` and its body `F_x_b` (runtime/cpu.h `SWR_FN`).
    Without the body, only the wrapper's entry is counted.
