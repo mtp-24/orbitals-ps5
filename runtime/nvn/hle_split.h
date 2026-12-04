@@ -113,3 +113,71 @@ static const void *split_pick(const uint64_t *h, int n, int *list, uint32_t *tot
     const void *cut[1]; int m = split_pick_n(h, n, 2, cut, list, before, total);
     return m ? cut[0] : NULL;
 }
+
+// ---------- Where a submission could be cut (NXRT_VK_SPLIT_SURVEY=1: a log line for some big submissions; measurement only) ----------
+// Every record boundary at depth 0 is a possible cut, at a target change (what split_pick_n takes) or inside a pass (a cut there would end the pass and
+// begin it again with its contents loaded: not done yet). A boundary passes the same tests as a candidate: no condition in force, no signal after it,
+// no condition after it reading a report before it. The line gives, for 2 to 4 pieces with each kind, the largest piece (% of the draws) the nearest
+// passing boundaries leave, so whether even pieces exist inside the passes when the target changes do not give them
+typedef struct { uint64_t rec, first_report; uint32_t draws; uint8_t rt; } survey_b;
+typedef struct { survey_b *b; int nb, cap, cond, waits, ncall_draws, maxcall, passes; uint64_t rec, first_report, last_cond, last_signal; uint32_t draws, pass_draws, max_pass; split_state rt; } survey_t;
+static int survey_walk(survey_t *v, const uint8_t *p, int depth, uint64_t *budget) {
+    for (;;) {
+        op_hdr h; memcpy(&h, p, sizeof h);
+        if (!(*budget)--) return -1;
+        if (h.op >= OP_COUNT_ || h.size < 8 || (h.size & 7) || (h.op != OP_END && h.size > (64u << 20))) return -1;
+        const uint8_t *a = p + 8;
+        v->rec++;
+        if (!depth && v->draws && !v->cond && h.op != OP_END && v->nb < v->cap) {
+            int rt = h.op == OP_SET_RT && split_same_bind(&v->rt, (const p_set_rt *)a) == 0;
+            v->b[v->nb++] = (survey_b){v->rec, v->first_report, v->draws, (uint8_t)rt};
+        } else if (h.op == OP_SET_RT) split_same_bind(&v->rt, (const p_set_rt *)a);
+        switch (h.op) {
+        case OP_END: return 0;
+        case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); if (!t) return -1; p = t; continue; }
+        case OP_CALL: { uint64_t t; memcpy(&t, a, 8); if (depth >= 8 || !t) return -1; uint32_t d0 = v->draws;
+                        if (survey_walk(v, (const uint8_t *)(uintptr_t)t, depth + 1, budget)) return -1;
+                        if (!depth) { uint32_t d = v->draws - d0; v->ncall_draws += (int)d; if ((int)d > v->maxcall) v->maxcall = (int)d; } break; }
+        case OP_SET_RT: { const p_set_rt *r = (const p_set_rt *)a; if (r->n > 0 || r->depth) { v->passes++; if (v->pass_draws > v->max_pass) v->max_pass = v->pass_draws; v->pass_draws = 0; } break; }
+        case OP_RENDER_COND: { int m = ((const p_render_cond *)a)->mode; v->cond = m != 2; if (m < 2) v->last_cond = v->rec; break; }
+        case OP_REPORT_COUNTER: if (!v->first_report) v->first_report = v->rec; break;
+        case OP_SIGNAL_EVENT: v->last_signal = v->rec; break;
+        case OP_WAIT_EVENT: v->waits++; break;
+        case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_DRAW_TEX: v->draws++; v->pass_draws++; break;
+        default: break;
+        }
+        p += h.size;
+    }
+}
+static double survey_max_piece(const survey_t *v, int ways, int rt_only) {   // the largest piece (% of draws) with the nearest passing boundaries; 100: none
+    uint32_t prev = 0, worst = 0; int from = 0;
+    for (int k = 1; k < ways; k++) {
+        uint32_t target = (uint32_t)((uint64_t)v->draws * (uint64_t)k / (uint64_t)ways); int best = -1;
+        for (int j = from; j < v->nb; j++) {
+            const survey_b *x = &v->b[j];
+            if ((rt_only && !x->rt) || (x->first_report && x->first_report < x->rec && v->last_cond > x->rec) || !(v->last_signal < x->rec) || x->draws <= prev) continue;
+            if (best < 0 || (x->draws > target ? x->draws - target : target - x->draws) < (v->b[best].draws > target ? v->b[best].draws - target : target - v->b[best].draws)) best = j;
+        }
+        if (best < 0) break;
+        if (v->b[best].draws - prev > worst) worst = v->b[best].draws - prev;
+        prev = v->b[best].draws; from = best + 1;
+    }
+    if (v->draws - prev > worst) worst = v->draws - prev;
+    return v->draws ? 100.0 * worst / v->draws : 100.0;
+}
+static void split_survey(const uint64_t *h, int n, uint64_t seq) {
+    static int on = -1, lines; static uint64_t seen; static survey_b *buf; enum { CAP = 1 << 16 };
+    if (on < 0) { on = vkc_int("split_survey", 0); if (on) buf = malloc(CAP * sizeof *buf); if (!buf) on = 0; }
+    if (!on || lines >= 400) return;
+    survey_t v = {0}; v.b = buf; v.cap = CAP; uint64_t budget = 1u << 24;
+    for (int i = 0; i < n; i++) if (h[i] && survey_walk(&v, (const uint8_t *)(uintptr_t)h[i], 0, &budget)) return;
+    if (v.draws < SPLIT_MIN || (seen++ % 40)) return;   // one big submission in 40
+    if (v.pass_draws > v.max_pass) v.max_pass = v.pass_draws;
+    int nrt = 0, nok = 0, nrtok = 0;
+    for (int j = 0; j < v.nb; j++) { const survey_b *x = &v.b[j]; int ok = !(x->first_report && x->first_report < x->rec && v.last_cond > x->rec) && v.last_signal < x->rec; nok += ok; nrt += x->rt; nrtok += ok && x->rt; }
+    lines++;
+    LOG("[nvn] split survey: op %llu, %u draws in %d lists, %d passes (largest %u draws), %d draws in calls (largest call %d), %d waits, last signal at record %llu of %llu; "
+        "depth-0 boundaries %d (%d pass), target changes %d (%d pass); largest piece %% with target changes 2/3/4: %.0f/%.0f/%.0f, with any boundary: %.0f/%.0f/%.0f",
+        (unsigned long long)seq, v.draws, n, v.passes, v.max_pass, v.ncall_draws, v.maxcall, v.waits, (unsigned long long)v.last_signal, (unsigned long long)v.rec,
+        v.nb, nok, nrt, nrtok, survey_max_piece(&v, 2, 1), survey_max_piece(&v, 3, 1), survey_max_piece(&v, 4, 1), survey_max_piece(&v, 2, 0), survey_max_piece(&v, 3, 0), survey_max_piece(&v, 4, 0));
+}

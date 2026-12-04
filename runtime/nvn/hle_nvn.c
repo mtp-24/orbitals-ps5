@@ -1566,6 +1566,7 @@ static unsigned __stdcall aq_main(void *arg) {
             g_w0.seq = seq; g_w0.serial = op.serial; g_w0.ticket = ticket; g_w0.h = op.h; g_w0.n = op.n; g_w0.active = 1;
             const void *cuts[PAR_MAX - 1]; int cl[PAR_MAX - 1]; uint32_t total = 0, before[PAR_MAX - 1]; int m = 0;
             if (split_on()) { m = split_pick_n(op.h, op.n, g_nw, cuts, cl, before, &total); NVN_TL(TL_SPLIT, seq, total, m ? before[0] : 0); }
+            split_survey(op.h, op.n, seq);   // NXRT_VK_SPLIT_SURVEY=1 (measurement)
             if (m && post_pieces(&op, seq, ticket, m, cuts, cl)) {
                 cut = cuts[0]; n0 = cl[0] + 1;   // worker 0: the lists up to the first cut's; it waits for the others before its next op (busy)
                 atomic_fetch_add(&g_splits, 1); atomic_fetch_add(&g_split_draws1, before[0]); atomic_fetch_add(&g_split_draws2, total - before[0]); atomic_fetch_add(&g_split_pieces, (uint64_t)m + 1);
