@@ -13,6 +13,7 @@ A request is a file <name>.req whose first line is one command:
   launch          start PPSA99300 (only this title)
   stop            close PPSA99300 if it runs (only this title)
   status          is PPSA99300 running; the focused app
+  register        register /data/homebrew/PPSA99300 again (after its sce_sys/param.json changed); only while it is stopped
   klog [BYTES]    the last BYTES of the kernel log (default 65536, at most 4 MiB), as text in the answer
   crc32 PATH      size and CRC32 of a file under /data/homebrew/PPSA99300 or /data/orbitals, read on the console (ftpsrv shows SELF
                   files decrypted, so SIZE and RETR cannot check an uploaded eboot.bin)
@@ -112,7 +113,16 @@ def do(cmd: str, args: list[str]) -> dict:
             return {"ok": False, "error": "crc32 takes a file under the title's folder or /data/orbitals"}
         r = engine("POST", "/api/ps5/fs/hash", {"addr": CONSOLE, "path": path, "algo": "crc32"}, timeout=300)
         return {"ok": "crc32" in r and not r.get("err"), "crc32": r.get("crc32"), "size": r.get("size"), **({} if "crc32" in r else {"engine": r})}
-    return {"ok": False, "error": f"unknown command {cmd!r} (launch, stop, status, klog [bytes], crc32 path)"}
+    if cmd == "register":
+        # the title's own folder only (the console reads sce_sys/param.json when a folder is registered); not while it runs
+        ids, f = title_apps()
+        if not f.get("ok"):
+            return {"ok": False, "error": f.get("error", "focus failed")}
+        if ids:
+            return {"ok": False, "error": "running: stop it first", "app_ids": ids}
+        r = engine("POST", "/api/ps5/app/register", {"addr": CONSOLE, "src_path": f"/data/homebrew/{TITLE}"}, timeout=300)
+        return {"ok": bool(r.get("title_id")) and not r.get("error") and not r.get("err"), "engine": r}
+    return {"ok": False, "error": f"unknown command {cmd!r} (launch, stop, status, register, klog [bytes], crc32 path)"}
 
 
 def ftp() -> ftplib.FTP:
