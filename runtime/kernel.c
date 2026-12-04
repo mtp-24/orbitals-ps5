@@ -108,7 +108,7 @@ static void wake(KThread* t, int result){
 
 static int woke_nl(KThread* t){   /* NXRT_COUNT: a blocked wait ended by a wake: its wake-to-run time */
   if(g_cnt_on){ u64 d=plat_ns()-t->wake_ns; CNT_ADD(woken,1); CNT_ADD(wake_ns,d); CNT_ADD(wake_bin[cnt_lat_bin(d)],1);
-    if(t->is_main){ CNT_ADD(woken_m,1); CNT_ADD(wake_ns_m,d); } }
+    CNT_ADD(t_woken[t->id%CNT_T],1); CNT_ADD(t_wake_ns[t->id%CNT_T],d); }
   return 1; }
 
 static void kobj_signal_nl(KObj* o){ for(int i=0;i<o->nwait;i++) wake(o->waiters[i],0); }

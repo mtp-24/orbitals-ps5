@@ -1410,7 +1410,7 @@ static int aq_on(void) { if (g_aq_on < 0) { const char *e = getenv("SWR_ASYNC_SU
 static int aq_busy(void) { return aq_on() && atomic_load(&g_aq_done) < g_aq_tail; }
 static uint64_t g_aq_tail_peek(void) { return g_aq_tail; }
 static uint64_t g_aq_done_peek(void) { return atomic_load(&g_aq_done); }
-// ---------- Parallel translation (NXRT_VK_PARALLEL=1, gfx_parallel) ----------
+// ---------- Parallel translation (NXRT_VK_PARALLEL, on by default; =0 for one translation thread; gfx_parallel) ----------
 // Most of a co-op frame's draws come in two submissions of one queue (about 1,800 and 2,530 at the spawn view), a near-empty one between them. While the
 // translation thread (worker 0) translates a submission, worker 1 takes the submissions of the same queue that come after it: it starts from the queue
 // state worker 0's submission began with (saved when worker 0 took it), walks that submission's lists for their effect on the state without translating
@@ -1418,9 +1418,9 @@ static uint64_t g_aq_done_peek(void) { return atomic_load(&g_aq_done); }
 // commits only after the one before (gfx_order), so the GPU gets them in order. Before worker 0 takes its next op it waits for worker 1 to be idle and
 // takes the state worker 1 left. Ops count as done in queue order (aq_finish). Presents and everything else stay on worker 0
 static int par_on(void) {   // the workers (0: one). Not with NXRT_VK_DEFER: its recording has one producer (vk_defer.c), and the others record into worker 0's upload buffer
-    static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_PARALLEL"), *d = getenv("NXRT_VK_DEFER"); v = e && atoi(e) > 0 && !(d && atoi(d) > 0) ? gfx_parallel() : 0;
+    static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_PARALLEL"), *d = getenv("NXRT_VK_DEFER"); v = (e ? atoi(e) > 0 : 1) && !(d && atoi(d) > 0) ? gfx_parallel() : 0;   // on unless NXRT_VK_PARALLEL=0 (Orbitals plays with it: +1-2 fps)
         if (v > PAR_MAX) v = PAR_MAX; if (v == 1) v = 0;
-        if (v) LOG("[nvn] parallel translation: %d workers (NXRT_VK_PARALLEL, NXRT_VK_SPLIT_WAYS)", v); else if (e && atoi(e) > 0) LOG("[nvn] parallel translation: off (NXRT_VK_DEFER is on, or the backend has no second worker)"); } return v; }
+        if (v) LOG("[nvn] parallel translation: %d workers (NXRT_VK_PARALLEL, NXRT_VK_SPLIT_WAYS)", v); else if (!e || atoi(e) > 0) LOG("[nvn] parallel translation: off (NXRT_VK_DEFER is on, or the backend has no second worker)"); } return v; }
 static uint64_t g_ticket_next = 1;   // under g_aq_mu
 static struct {
     int active; uint64_t seq, serial, ticket; uint64_t *h; int n;   // worker 0's submission in progress (h: its own copy of the list, for worker 1's walk)
@@ -1438,7 +1438,7 @@ static void par_state_lock(int on, uint64_t serial) {   // serial: the queue bei
     else { pthread_mutex_unlock(&g_aq_mu); for (int k = PAR_MAX - 1; k >= 1; k--) pthread_mutex_unlock(&g_sub_muw[k]); }
 }
 static int par_busy(void) { for (int k = 1; k < g_nw; k++) if (g_wk[k].busy) return 1; return 0; }   // under g_aq_mu
-// ---------- One submission split among the workers (NXRT_VK_SPLIT=1, with NXRT_VK_PARALLEL=1) ----------
+// ---------- One submission split among the workers (NXRT_VK_SPLIT, with NXRT_VK_PARALLEL: both on by default, =0 turns one off) ----------
 // The two big submissions of a co-op frame arrive about a translation apart, so whole submissions never overlap. A submission of at least
 // NXRT_VK_SPLIT_MIN draws (600) is cut at target changes (OP_SET_RT at the level of its lists) into as many pieces as there are workers (NXRT_VK_SPLIT_WAYS, 4 by
 // default; fewer when the cuts are not there), of about equal draws: worker 0 translates up to the first cut; worker k starts from the submission's
@@ -1448,7 +1448,7 @@ static int par_busy(void) { for (int k = 1; k < g_nw; k++) if (g_wk[k].busy) ret
 enum { SPLIT_MIN = 1200 };
 // With splits on, the other workers only ever translate pieces of a split: whole submissions after worker 0's (the experiment before, no gain) would carry
 // GPU events and parked slots across the copies
-static int split_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_SPLIT"); v = e && atoi(e) > 0; } return v; }
+static int split_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_SPLIT"); v = e ? atoi(e) > 0 : 1; } return v; }   // on unless NXRT_VK_SPLIT=0
 static int split_min(void) { static int v = -1; if (v < 0) { const char *e = getenv("NXRT_VK_SPLIT_MIN"); v = e && atoi(e) > 0 ? atoi(e) : 600; } return v; }   // the smallest submission split (draws and dispatches); 600 since session ways2 (SPLIT_MIN: the old 1200)
 #define SPLIT_MIN_NOW ((uint32_t)split_min())
 #include "hle_split.h"   // split_pick_n: where a submission is cut

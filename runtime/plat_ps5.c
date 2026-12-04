@@ -121,7 +121,7 @@ void pm_lock(PMutex* m){
   for(int i=0;i<spin && !got;i++){ __builtin_ia32_pause(); got= !pthread_mutex_trylock(&m->l); }
   if(!got) pthread_mutex_lock(&m->l);
   if(g_cnt_on){ u64 d=plat_ns()-t0; CNT_ADD(klock_busy,1); CNT_ADD(klock_busy_ns,d);
-    KThread* k=kthread_cur(); if(k && k->is_main){ CNT_ADD(klock_busy_m,1); CNT_ADD(klock_busy_ns_m,d); } } }
+    KThread* k=kthread_cur(); if(k){ CNT_ADD(t_busy[k->id%CNT_T],1); CNT_ADD(t_busy_ns[k->id%CNT_T],d); } } }
 
 void kernel_wake_flush(void);
 void pm_unlock(PMutex* m){ pthread_mutex_unlock(&m->l); if(m==&g_klock) kernel_wake_flush(); }   /* NXRT_WAKE_LATE's wakes */

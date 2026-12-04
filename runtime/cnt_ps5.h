@@ -4,13 +4,16 @@
 #include <stdint.h>
 extern int g_cnt_on;
 enum { CNT_SLEEP_BINS = 6 };   /* requested: <50 us, <200 us, <1 ms, <5 ms, <20 ms, more */
-enum { CNT_LAT_BINS = 7 };     /* wake to running: <10 us, <25, <50, <100, <250, <1000, more */
+enum { CNT_LAT_BINS = 7 };
+enum { CNT_T = 256 };     /* wake to running: <10 us, <25, <50, <100, <250, <1000, more */
 typedef struct {
   uint64_t klock, klock_busy, klock_busy_ns;            /* the guest kernel lock: taken, found held, time waited for it */
   uint64_t waits, woken, wake_ns, wake_bin[CNT_LAT_BINS]; /* guest waits that blocked; woken ones, their wake-to-run time */
   uint64_t sleep_n[CNT_SLEEP_BINS], sleep_req[CNT_SLEEP_BINS], sleep_got[CNT_SLEEP_BINS];
   uint64_t gpuw_n, gpuw_ns, gpuw_long, gpuw_long_ns;      /* vkWaitSemaphores/vkWaitForFences; those of 1.5 ms or more */
-  uint64_t klock_busy_m, klock_busy_ns_m, woken_m, wake_ns_m;   /* the game's main thread's share of the above */
+  /* per guest thread (its id mod CNT_T): the lock waits and wake-ups of the busiest game threads (prof_ps5.c picks them; the
+     thread named main sits idle in Orbitals, the game thread is another) */
+  uint64_t t_busy[256], t_busy_ns[256], t_woken[256], t_wake_ns[256];
 } Cnt;
 extern Cnt g_cnt;
 #define CNT_ADD(f, v) __atomic_fetch_add(&g_cnt.f, (uint64_t)(v), __ATOMIC_RELAXED)

@@ -52,7 +52,7 @@ __attribute__((constructor)) static void cnt_init(void){ cnt_env(); }
 static void cpus(FILE* f, const u32* c){ u32 n=0; for(int i=0;i<16;i++) n+=c[i]; if(!n) return;
   fprintf(f,"      on CPUs:"); for(int i=0;i<16;i++) if(c[i]) fprintf(f," %d:%.0f%%",i,100.0*c[i]/n); fprintf(f,"\n"); }
 static void cnt_report(FILE* f, unsigned long long frames){
-  Cnt c; memcpy(&c,&g_cnt,sizeof c); memset(&g_cnt,0,sizeof g_cnt);   /* (a count racing the reset can be lost: fine for these) */
+  static Cnt c; memcpy(&c,&g_cnt,sizeof c); memset(&g_cnt,0,sizeof g_cnt);   /* (a count racing the reset can be lost: fine for these) */
   double fr= frames? (double)frames : 1;
   fprintf(f,"\ncounters (NXRT_COUNT), a frame over %llu frames:\n",frames);
   fprintf(f,"  guest kernel lock: taken %.0f, found held %.1f, waited %.3f ms\n",c.klock/fr,c.klock_busy/fr,c.klock_busy_ns/fr/1e6);
@@ -63,8 +63,13 @@ static void cnt_report(FILE* f, unsigned long long frames){
   static const char* sb[CNT_SLEEP_BINS]={"<50us","<200us","<1ms","<5ms","<20ms",">=20ms"};
   fprintf(f,"  host sleeps (asked / got, average us; count a frame):\n");
   for(int i=0;i<CNT_SLEEP_BINS;i++) if(c.sleep_n[i]) fprintf(f,"    %-7s %.1f a frame, asked %.0f us, got %.0f us\n",sb[i],c.sleep_n[i]/fr,c.sleep_req[i]/1e3/c.sleep_n[i],c.sleep_got[i]/1e3/c.sleep_n[i]);
-  fprintf(f,"  of these, the main thread: lock found held %.1f, waited %.3f ms; woken %.1f, wake to running %.3f ms\n",
-          c.klock_busy_m/fr,c.klock_busy_ns_m/fr/1e6,c.woken_m/fr,c.wake_ns_m/fr/1e6);
+  /* the three guest threads with the most game-code samples this window (the game thread first, as a rule) */
+  int top3[3]={-1,-1,-1};
+  for(int i=0;i<THREADS;i++){ if(!g_tc[i].ticks || !g_tc[i].game) continue;
+    for(int k=0;k<3;k++) if(top3[k]<0 || g_tc[i].game>g_tc[top3[k]].game){ for(int j=2;j>k;j--) top3[j]=top3[j-1]; top3[k]=i; break; } }
+  for(int k=0;k<3 && top3[k]>=0;k++){ const ThreadCount* t=&g_tc[top3[k]]; unsigned s=(unsigned)(t->id%CNT_T);
+    fprintf(f,"  of these, thread %llu (game samples %u, %s): lock found held %.1f, waited %.3f ms; woken %.1f, wake to running %.3f ms\n",
+            (unsigned long long)t->id,t->game,k? "next busiest" : "the busiest",c.t_busy[s]/fr,c.t_busy_ns[s]/fr/1e6,c.t_woken[s]/fr,c.t_wake_ns[s]/fr/1e6); }
   fprintf(f,"  GPU waits: %.1f a frame, %.3f ms; of 1.5 ms or more %.2f a frame, %.3f ms\n",c.gpuw_n/fr,c.gpuw_ns/fr/1e6,c.gpuw_long/fr,c.gpuw_long_ns/fr/1e6); }
 /* the focus thread: a host thread of the runtime the profile follows on its own (the NVN translation thread registers itself:
    hle_nvn.c aq_main), with its runtime offsets apart */
