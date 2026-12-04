@@ -1476,6 +1476,9 @@ static unsigned __stdcall wk_main(void *arg) {   // worker k >= 1
     const int k = (int)(uintptr_t)arg;
     static const wchar_t *names[PAR_MAX] = {L"nvn translation", L"nvn translation 2", L"nvn translation 3", L"nvn translation 4"};
     SetThreadDescription(GetCurrentThread(), names[k]); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef __PS5__
+    { extern void plat_pin(int role, unsigned long long guest_id); plat_pin(2, 0); }
+#endif
     gfx_worker(k);
     uint64_t *wh = NULL; int wcap = 0;
     for (;;) {
@@ -1544,6 +1547,9 @@ static int post_pieces(const aop_t *op, uint64_t seq, uint64_t t0, int m, const 
 }
 static unsigned __stdcall aq_main(void *arg) {
     (void)arg; SetThreadDescription(GetCurrentThread(), L"nvn translation"); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef __PS5__
+    { extern void plat_pin(int role, unsigned long long guest_id); plat_pin(2, 0); }
+#endif
 #if defined(_WIN32) || defined(__PS5__)   /* the sampling profilers: plat.c, prof_ps5.c */
     { extern void plat_prof_add_focus_thread(HANDLE h); const char *pf = getenv("SWR_PROF_FOCUS"); if (!pf || !*pf) plat_prof_add_focus_thread(GetCurrentThread()); }   /* profile=1 samples it too, and on its own (focus); SWR_PROF_FOCUS=completion: vk_submit.c's completion thread instead */
 #endif

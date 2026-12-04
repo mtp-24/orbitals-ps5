@@ -493,6 +493,9 @@ static unsigned __stdcall present_main(void *arg) {
     (void)arg;
     SetThreadDescription(GetCurrentThread(), L"vk present");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#ifdef __PS5__
+    { extern void plat_pin(int role, unsigned long long guest_id); plat_pin(3, 0); }   /* PIN_GPU */
+#endif
     {   // the startup screen before anything else (the game's first presents wait in the queue meanwhile)
         const char *e = getenv("SWR_SPLASH_SECONDS"); double secs = e && *e ? atof(e) : 1.0; if (secs < 1.0) secs = 1.0;
         if (!splash_make()) {

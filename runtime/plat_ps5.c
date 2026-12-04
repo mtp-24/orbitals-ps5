@@ -292,6 +292,31 @@ void plat_thread_low_priority(void){
   pthread_setprio(pthread_self(), 750);
 }
 
+/* NXRT_PIN="main:0x1,guest:0x1ffc,xlate:0x1f00,gpu:0x1f00,t127:0x4" (off by default): each thread sets its own CPU mask at its
+   start by role (main = the game's main thread, guest = its other threads, xlate = the NVN translation threads, gpu = submit,
+   completion and present), or by guest thread id (tN, before its role). Masks within the title's CPUs 0-12 (0x1fff).
+   NXRT_PIN_PRIO="xlate:700,gpu:700": the role's priority after its own (256 highest .. 767; 700 the default, 640 the
+   translation threads' own) */
+int32_t scePthreadSetaffinity(pthread_t thread, uint64_t mask);
+static u64 pin_lookup(const char* env, const char* key){
+  const char* s=getenv(env); if(!s) return 0;
+  size_t n=strlen(key);
+  for(const char* p=s; *p; ){
+    if(!strncmp(p,key,n) && p[n]==':') return strtoull(p+n+1,NULL,0);
+    p=strchr(p,','); if(!p) break; p++; }
+  return 0; }
+void plat_pin(int role, u64 guest_id){
+  static const char* const names[]={"main","guest","xlate","gpu"};
+  if(role<0 || role>3 || !getenv("NXRT_PIN") && !getenv("NXRT_PIN_PRIO")) return;
+  char key[32]; snprintf(key,sizeof key,"t%llu",(unsigned long long)guest_id);
+  u64 m= guest_id? pin_lookup("NXRT_PIN",key) : 0;
+  if(!m) m=pin_lookup("NXRT_PIN",names[role]);
+  m&=0x1fffull;
+  if(m){ int r=scePthreadSetaffinity(pthread_self(),m);
+    static int said[4]; if(!said[role] || r){ said[role]=1; fprintf(stderr,"pin: %s thread%s%s to CPUs %#llx (%d)\n",names[role],guest_id? " " : "",guest_id? key : "",(unsigned long long)m,r); } }
+  u64 pr=pin_lookup("NXRT_PIN_PRIO",names[role]);
+  if(pr>=256 && pr<=767) pthread_setprio(pthread_self(),(int)pr); }
+
 void plat_thread_high_priority(void){
   pthread_setprio(pthread_self(), 650);
 }

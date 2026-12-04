@@ -37,6 +37,8 @@ typedef void (*PThreadFn)(void* arg);
 int  plat_thread(PThreadFn fn, void* arg, size_t stack);
 void plat_thread_low_priority(void);
 void plat_thread_high_priority(void);
+enum { PIN_MAIN, PIN_GUEST, PIN_XLATE, PIN_GPU };
+void plat_pin(int role, u64 guest_id);   /* NXRT_PIN: this thread's CPUs (and NXRT_PIN_PRIO its priority) by role */
 void plat_thread_exit(void);
 __attribute__((noreturn)) void plat_exit(int code, int run_atexit);   /* ends the process now, without joining the guest threads */
 void* plat_thread_self(void); void plat_thread_forget(void* h); int plat_thread_pc(void* h, u64* pc); int plat_addr_module(u64 a, char* name, int n, u64* off); int plat_addr_base(u64 a, char* name, int n, u64* off);

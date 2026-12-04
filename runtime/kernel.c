@@ -141,6 +141,7 @@ void swr_fpcr_apply(CPU* c);
 
 static void thread_body(void* p){
   KThread* t=p; kthread_set(t); CPU* c=&t->cpu;
+  plat_pin(t->is_main? PIN_MAIN : PIN_GUEST,t->id);
   __atomic_store_n(&t->host,plat_thread_self(),__ATOMIC_RELEASE);
   swr_fpcr_apply(c);
   LOGV("[thread %llu] starts at %llx\n",(unsigned long long)t->id,(unsigned long long)c->pc);
@@ -557,7 +558,8 @@ static u32 svc_get_info(u32 id0, u32 h, u64 id1, u64* out){
 
 static u32 svc_get_info_(u32 id0, u32 h, u64 id1, u64* out){
   switch(id0){
-    case 0: *out=0xF; return 0;                                  /* CoreMask */
+    case 0: { static u64 m; if(!m){ const char* e=getenv("NXRT_CORE_MASK"); m= e? strtoull(e,NULL,0) : 0; if(!m || (m&~0x3Full)) m=0xF; }
+      *out=m; return 0; }                                        /* CoreMask; NXRT_CORE_MASK=0x3F: the six cores main.npdm allows (0-5) */
     case 1: *out=0xFFFFFFFFFFFFFFFFull>>(64-60)<<4; *out=0xFFFFFFFFFFFFFFF0ull; return 0;
     case 2: *out=ALIAS_BASE; return 0;
     case 3: *out=ALIAS_SIZE; return 0;

@@ -94,6 +94,7 @@ void plat_yield(void){ SwitchToThread(); }
 void plat_thread_low_priority(void){ extern int plat_ncpu(void); SetThreadPriority(GetCurrentThread(), plat_ncpu()<=2? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL); }
 
 void plat_thread_high_priority(void){ SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL); }
+void plat_pin(int role, u64 guest_id){ (void)role; (void)guest_id; }
 
 u64 plat_thread_cpu_ns(void){ FILETIME c,e,k,u; if(!GetThreadTimes(GetCurrentThread(),&c,&e,&k,&u)) return 0; return ((((u64)k.dwHighDateTime<<32)|k.dwLowDateTime)+(((u64)u.dwHighDateTime<<32)|u.dwLowDateTime))*100; }
 
@@ -674,6 +675,7 @@ void plat_yield(void){ sched_yield(); }
 void plat_thread_low_priority(void){ }
 
 void plat_thread_high_priority(void){ }
+void plat_pin(int role, u64 guest_id){ (void)role; (void)guest_id; }
 
 u64 plat_thread_cpu_ns(void){ struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts); return (u64)ts.tv_sec*1000000000ull+ts.tv_nsec; }
 

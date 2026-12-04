@@ -136,6 +136,9 @@ static unsigned __stdcall submit_main(void *arg) {
     (void)arg;
     SetThreadDescription(GetCurrentThread(), L"vk submit");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef __PS5__
+    { extern void plat_pin(int role, unsigned long long guest_id); plat_pin(3, 0); }   /* PIN_GPU */
+#endif
     AcquireSRWLockExclusive(&g_lk);
     while (!atomic_load(&g_stop) && !atomic_load(&g_vk.lost)) {
         if (g_flush_done == g_flush_req) { SleepConditionVariableSRW(&g_flush_cv, &g_lk, 100, 0); continue; }
@@ -177,6 +180,9 @@ static unsigned __stdcall completion_main(void *arg) {
     { const char *e = getenv("SWR_PROF_FOCUS"); if (e && !strcmp(e, "completion")) { extern void plat_prof_add_focus_thread(HANDLE h); plat_prof_add_focus_thread(GetCurrentThread()); } }
 #endif
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef __PS5__
+    { extern void plat_pin(int role, unsigned long long guest_id); plat_pin(3, 0); }   /* PIN_GPU */
+#endif
     while (!atomic_load(&g_stop) && !atomic_load(&g_vk.lost)) {
         atomic_store(&g_comp_beat, now_ns());
         AcquireSRWLockExclusive(&g_lk);
