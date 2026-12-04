@@ -2,7 +2,8 @@
 // the other translation workers (NXRT_VK_PARALLEL, on by default; NXRT_VK_SPLIT_WAYS of them in all, 4 by default: session ways2, 2026-12-04): each worker thread says which copy it uses
 // (swr_tls.vkr), every other thread uses copy 0. Calls that
 // carry a submission's work go to the calling thread's copy; settings and per-frame or per-object housekeeping go to every copy in use; the debug
-// dumps stay with copy 0 (the parallel mode is off while they are on)
+// dumps stay with copy 0, except NXRT_VK_PASSDUMP / NXRT_VK_TEXDUMP: each copy reads them, so with parallel translation (on by
+// default) a worker dumps only its own pieces of a split submission; set NXRT_VK_PARALLEL=0 for whole submissions
 #include "vk_replay.h"
 
 #define VKR_DECL(P) \

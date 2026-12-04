@@ -9,10 +9,12 @@ whose shape no longer matches. Make a new profile after the lifter or the genera
 
 ## Making a new one
 
-1. Hot functions. Use a run with `NXRT_COUNT=1`: its hotpc files and the symbol list of the same build give the list.
+1. Hot functions. They come from a run with `NXRT_COUNT=1` and `profile=1` in Orbitals.ini. The profiler writes the
+   hotpc files only when `profile=1` is set. Make the list from those files and the symbol list of the same build.
 
-       llvm-nm -n --defined-only build/ps5/link/link/llvm-pie.elf > syms.txt    # from that build, before building again
-       python3.14 ps5/order_file.py syms.txt build/ps5/runs/<session>/<run>/hotpc-*.txt -o build/ps5/order/order.txt --pgo-list 3000
+       python3.14 ps5/session.py hot --ini display_resolution=0,scene_resolution=0,ue_fps=60,profile=1 count:NXRT_COUNT=1
+       /opt/homebrew/opt/llvm@22/bin/llvm-nm -n --defined-only build/ps5/link/link/llvm-pie.elf > syms.txt   # that build, before building again
+       python3.14 ps5/order_file.py syms.txt build/ps5/runs/hot/count/hotpc-*.txt -o build/ps5/order/order.txt --pgo-list 3000
 
    `--pgo-list` writes `order.txt.pgo-list` with each function `F_x` and its body `F_x_b` (runtime/cpu.h `SWR_FN`).
    Without the body, only the wrapper's entry is counted.

@@ -160,6 +160,8 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
     # a counting build. Lifted functions it does not cover, or that changed since, build as without it (clang skips a
     # function whose shape no longer matches the profile); make a new one after the lifter changes (ps5/pgo/README.md)
     default_profile = Path(__file__).resolve().parent / "pgo" / "orbitals.profdata"
+    if pgo == "gen" and pgo_use not in ("", "off", "0"):
+        print(f"PGO: PS5_PGO_USE={pgo_use} left out: a counting build uses no profile")
     if pgo_use in ("off", "0") or pgo == "gen":
         pgo_use = ""
     elif not pgo_use and default_profile.exists():
@@ -180,8 +182,8 @@ def compile_objects(sdk: Path, generated: Path, env: dict[str, str], jobs: int) 
         if pgo_list and "lift" in parts:
             lift += ["-fprofile-instr-generate", f"-fprofile-list={Path(pgo_list).resolve()}"]
         print(f"PGO: counting {', '.join(sorted(parts & {'rt', 'nvn', 'lift'}))}{' (lifted: the functions in ' + pgo_list + ')' if pgo_list and 'lift' in parts else ''}")
-    elif pgo:
-        raise SystemExit(f"PS5_PGO={pgo}: only gen (PS5_PGO_USE=<file> builds with a profile)")
+    elif pgo not in ("", "0", "off"):
+        raise SystemExit(f"PS5_PGO={pgo}: gen, or 0/off (PS5_PGO_USE=<file> builds with a profile)")
     profile_dep = ""   # the profile as an input of every object it builds: one changed in place builds them again
     if pgo_use:
         if not Path(pgo_use).is_file():

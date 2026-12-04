@@ -9,6 +9,9 @@ enum { CNT_T = 256 };          /* per-thread slots: guest id mod CNT_T (two thre
 typedef struct {
   uint64_t klock, klock_busy, klock_busy_ns;            /* the guest kernel lock: taken, found held, time waited for it */
   uint64_t waits, woken, wake_ns, wake_bin[CNT_LAT_BINS]; /* guest waits that blocked; woken ones, their wake-to-run time */
+  /* (with NXRT_WAKE_LATE the wake time is stamped when the wake is made, so wake-to-run also holds the rest of the waker's
+     hold; with NXRT_WAIT_SPIN_US a spin's re-lock counts as another lock taken, and found held when it is: compare runs
+     with the same switches) */
   uint64_t sleep_n[CNT_SLEEP_BINS], sleep_req[CNT_SLEEP_BINS], sleep_got[CNT_SLEEP_BINS];
   uint64_t gpuw_n, gpuw_ns, gpuw_long, gpuw_long_ns;      /* vkWaitSemaphores/vkWaitForFences; those of 1.5 ms or more */
   /* per guest thread (its id mod CNT_T): the lock waits and wake-ups of the busiest game threads (prof_ps5.c picks them; the
