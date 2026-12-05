@@ -1,11 +1,12 @@
 # The default PGO profile (orbitals.profdata)
 
 `ps5/build_title.py` builds the runtime and the lifted code with `orbitals.profdata` unless `PS5_PGO_USE` names another
-profile or is `off`. It holds counts for every lifted function the co-op gameplay profile sampled (9,417; the list asks for
-12,000), made from the lifter of 5 December (the SIMD forms inlined in `acb17fd`). Gains, moving fps:
+profile or is `off`. It holds counts for the lifted functions two co-op gameplay profiles sampled (11,870), made from the code of `879ba85`. Gains, moving fps:
 - 5 December, 3,000 hottest functions: +1.2 (47.3 to 48.5, session pgo2, A-B-A-B against the same commit with `PS5_PGO_USE=off`).
 - 5 December, all 9,417 sampled functions, made from the new lifter's code: +0.6 over the old profile on that code (48.65 to
   49.25, session pgo4, B-C-B-C).
+- 5 December, remade after the FP inlining and host memcpy (`879ba85`), the functions of both profiles (11,870): +0.2 over the
+  stale profile (49.4 to 49.6, session pgo6), steadier runs. This is the current file.
 
 A function that changed since the profile was made builds as if there were no profile, because clang skips a function
 whose shape no longer matches. Make a new profile after the lifter or the generated code changes.
