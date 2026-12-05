@@ -180,3 +180,8 @@ game code does the decompression. Expected first-launch cost: tens of minutes of
 
 Push descriptors, merged light passes, hot-function layout, `-march=znver2`, CPU quotas, resolution-only cuts (Deck);
 parallel recording of pass draws (parity on the laptop); a larger `vkm_use` table (NXRT_VK_SEEN_BITS=16).
+Guest registers in C locals of the lifted functions (branch `exp/regs-local`, `SWR_REGS_LOCAL=1`, 2026-12-05): correct
+(tests/a64/flags_diff.py --ref, 13 seeds), but no tighter on the PS5's hot functions. All of x0-x28 with per-instruction
+write-back / reload at calls: +17 % instructions over ten hot files, stack spills where there were none (879 in one function),
+CPU-struct traffic not lower. Only registers that never cross a call, at most 8: most hot functions unchanged, the rest
+spill more. The CPU struct in L1 already works as the register file; x86-64 has about 12 free registers for 29 guest ones.
