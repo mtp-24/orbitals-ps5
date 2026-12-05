@@ -17,6 +17,11 @@ typedef struct {
   /* per guest thread (its id mod CNT_T): the lock waits and wake-ups of the busiest game threads (prof_ps5.c picks them; the
      thread named main sits idle in Orbitals, the game thread is another) */
   uint64_t t_busy[CNT_T], t_busy_ns[CNT_T], t_woken[CNT_T], t_wake_ns[CNT_T];
+  /* who wakes whom: a blocked wait ended by a wake, by the waiter (id, the SVC and its return address in the game) and the
+     waker (its guest id, 0 for a runtime thread; the SVC it was in and its return address, or the runtime's return address).
+     Counted with g_klock held (kernel.c woke_nl); a full table drops new pairs (wk_lost) */
+  struct { uint64_t id, lr, wid, wlr; uint32_t svc, wsvc; uint64_t n, blocked_ns, wake_ns; } wk[512];
+  uint64_t wk_lost;
 } Cnt;
 extern Cnt g_cnt;
 #define CNT_ADD(f, v) __atomic_fetch_add(&g_cnt.f, (uint64_t)(v), __ATOMIC_RELAXED)

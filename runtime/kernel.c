@@ -113,16 +113,33 @@ void kernel_wake_flush(void){   /* (also from pm_unlock(&g_klock), after the rel
   while(g_wqn>0){ KThread* t=g_wq[--g_wqn]; pc_signal(&t->cv); } }
 
 static void wake(KThread* t, int result){
-  t->wait_result=result; if(g_cnt_on) t->wake_ns=plat_ns();
+  t->wait_result=result;
+  if(g_cnt_on){ t->wake_ns=plat_ns(); KThread* w=kthread_cur();   /* who woke it: woke_nl counts the pair */
+    t->waker_id= w? w->id : 0; t->waker_svc= w? w->svc_now : 0; t->waker_lr= w? w->svc_lr : (u64)(uintptr_t)__builtin_return_address(0); }
   __atomic_store_n(&t->woken,1,__ATOMIC_RELEASE);   /* (NXRT_WAIT_SPIN_US reads it without g_klock) */
   int late=__atomic_load_n(&g_wake_late,__ATOMIC_RELAXED); if(late<0){ sync_env(); late=__atomic_load_n(&g_wake_late,__ATOMIC_RELAXED); }
   if(late && g_wqn<WQ_N){ g_wq[g_wqn++]=t; return; }
   pc_signal(&t->cv); }
 
-static int woke_nl(KThread* t){   /* NXRT_COUNT: a blocked wait ended by a wake: its wake-to-run time */
-  if(g_cnt_on){ u64 d=plat_ns()-t->wake_ns; CNT_ADD(woken,1); CNT_ADD(wake_ns,d); CNT_ADD(wake_bin[cnt_lat_bin(d)],1);
-    CNT_ADD(t_woken[t->id%CNT_T],1); CNT_ADD(t_wake_ns[t->id%CNT_T],d); }
+static void wk_note_nl(KThread* t, u64 now, u64 d);
+static int woke_nl(KThread* t){   /* NXRT_COUNT: a blocked wait ended by a wake: its wake-to-run time, and who woke it */
+  if(g_cnt_on){ u64 now=plat_ns(), d=now-t->wake_ns; CNT_ADD(woken,1); CNT_ADD(wake_ns,d); CNT_ADD(wake_bin[cnt_lat_bin(d)],1);
+    CNT_ADD(t_woken[t->id%CNT_T],1); CNT_ADD(t_wake_ns[t->id%CNT_T],d); wk_note_nl(t,now,d); }
   return 1; }
+/* a blocked wait that timed out: waker id ~0, its "return address" the timeout asked (ns), rounded to 100 us */
+static int timedout_nl(KThread* t, i64 asked){
+  if(g_cnt_on){ t->waker_id=~0ull; t->waker_svc=0; t->waker_lr=(u64)(asked/100000*100000); wk_note_nl(t,plat_ns(),0); }
+  return 0; }
+static void wk_note_nl(KThread* t, u64 now, u64 d){
+  {
+    u64 lr=t->svc_lr; u32 svc=t->svc_now; u32 n=sizeof g_cnt.wk/sizeof *g_cnt.wk;
+    u32 k=(u32)((t->id*0x9E3779B97F4A7C15ull ^ lr*31 ^ t->waker_id*0x85EBCA6Bull ^ t->waker_lr)%n);
+    for(u32 i=0;i<16;i++,k=(k+1)%n){ typeof(&g_cnt.wk[0]) e=&g_cnt.wk[k];
+      if(!e->n){ e->id=t->id; e->lr=lr; e->svc=svc; e->wid=t->waker_id; e->wlr=t->waker_lr; e->wsvc=t->waker_svc; }
+      else if(e->id!=t->id || e->lr!=lr || e->wid!=t->waker_id || e->wlr!=t->waker_lr) continue;
+      e->n++; e->blocked_ns+=now-t->wait0_ns; e->wake_ns+=d; goto counted; }
+    g_cnt.wk_lost++;
+    counted:; } }
 
 static void kobj_signal_nl(KObj* o){ for(int i=0;i<o->nwait;i++) wake(o->waiters[i],0); }
 
@@ -130,8 +147,8 @@ void kobj_signal(KObj* o){ pm_lock(&g_klock); kobj_signal_nl(o); pm_unlock(&g_kl
 
 /* call with the lock held. 1 = woken, 0 = timeout */
 static int sleep_nl(KThread* t, i64 timeout){
-  int blocked=!t->woken && timeout!=0;
-  if(g_cnt_on && blocked) CNT_ADD(waits,1);   /* (one that times out counts too) */
+  int blocked=!t->woken && timeout!=0; i64 asked=timeout;   /* (the spin below shortens timeout) */
+  if(g_cnt_on && blocked){ CNT_ADD(waits,1); t->wait0_ns=plat_ns(); }   /* (one that times out counts too) */
   if(blocked){
     if(g_wait_spin_ns<0) sync_env();
     kernel_wake_flush();   /* the wakes this thread made in this hold: pc_wait releases g_klock without pm_unlock */
@@ -144,7 +161,7 @@ static int sleep_nl(KThread* t, i64 timeout){
       if(timeout>0){ u64 spent=plat_ns()-now; timeout= spent>=(u64)timeout? 0 : timeout-(i64)spent; } } }
   if(timeout<0){ while(!t->woken) pc_wait(&t->cv,&g_klock,-1); return blocked? woke_nl(t) : 1; }
   u64 end=plat_ns()+(u64)timeout;
-  while(!t->woken){ u64 now=plat_ns(); if(now>=end) return 0; pc_wait(&t->cv,&g_klock,(i64)(end-now)); }
+  while(!t->woken){ u64 now=plat_ns(); if(now>=end) return blocked? timedout_nl(t,asked) : 0; pc_wait(&t->cv,&g_klock,(i64)(end-now)); }
   return blocked? woke_nl(t) : 1; }
 
 /* ============================================================ events */
@@ -966,6 +983,16 @@ void swr_svc(CPU* c, u32 imm){
   if(tw<0){ const char* e=getenv("SWR_TRACE_WAITS"); tw=0; if(e && sscanf(e,"%lf-%lf",&tw0,&tw1)==2){ tw=1; tw_base=plat_ns(); } }
   int timed= tw && (imm==0x0B || imm==0x18 || imm==0x1C || imm==0x34);
   u64 tw_t0= timed? plat_ns() : 0; u64 lr0=c->x[30];
+  /* NXRT_WAIT_BT=<thread>/<thread>/... (guest ids, 8 at most; any separator but a comma, which Orbitals.env tools split on): the guest call chain (frame pointers) of every 200th wait SVC
+     (WaitSynchronization, WaitProcessWideKeyAtomic, WaitForAddress) of those threads, 30 per thread at most, to see what
+     they wait for (the profile's who-woke table names them) */
+  { static int bt_init; static u64 bt_id[8]; static int bt_k, bt_n[8];
+    if(!bt_init){ bt_init=1; const char* e=getenv("NXRT_WAIT_BT"); while(e && *e && bt_k<8){ char* q; u64 v=strtoull(e,&q,10); if(q==e) break; bt_id[bt_k++]=v; e= *q? q+1 : q; } }
+    if(bt_k && (imm==0x18 || imm==0x1C || imm==0x34)){ KThread* bt=kthread_cur(); int j=0; while(bt && j<bt_k && bt_id[j]!=bt->id) j++;
+      if(bt && j<bt_k && bt_n[j]<30*200 && bt_n[j]++%200==0){ u64 fp=c->x[29]; char line[400]; int o=0;
+        for(int i=0;i<16 && fp>=AS_BASE && fp<AS_SIZE && !(fp&7) && o<(int)sizeof line-24;i++){ MemBlock b; mem_query(fp,&b); if(b.state==MS_FREE) break;
+          o+=snprintf(line+o,sizeof line-o," %llx",(unsigned long long)gr64(fp+8)); fp=gr64(fp); }
+        LOG("wait-bt: thread %llu svc 0x%x lr %llx args %llx %llx %llx %llx:%s\n",(unsigned long long)bt->id,imm,(unsigned long long)lr0,(unsigned long long)a0,(unsigned long long)a1,(unsigned long long)a2,(unsigned long long)a3,line); } } }
   KThread* st=kthread_cur(); if(st){ st->svc_lr=lr0; st->svc_now=imm; }
   swr_svc_(c,imm);
   if(st) st->svc_now=0;

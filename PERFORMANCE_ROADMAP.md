@@ -185,3 +185,15 @@ Guest registers in C locals of the lifted functions (branch `exp/regs-local`, `S
 write-back / reload at calls: +17 % instructions over ten hot files, stack spills where there were none (879 in one function),
 CPU-struct traffic not lower. Only registers that never cross a call, at most 8: most hot functions unchanged, the rest
 spill more. The CPU struct in L1 already works as the register file; x86-64 has about 12 free registers for 29 guest ones.
+The loop barrier, CBAR (2026-12-06). Any inline asm on a backward branch stops clang keeping the CPU struct's registers in
+host registers across the loop: the "memory" clobber, a `"+m"` on guest memory only, and an asm without operands alike. Without
+one, clang promotes and vectorises. On the console it doesn't pay. Guest loads as relaxed atomics without the barrier (still
+re-read each turn, so spin-waits stay correct): -2 fps moving (session atom1, 50.0 to 48.1). No barrier at all (unsafe, a
+bound): -0.8 (session none1, 49.9 to 49.1). The barrier stays as it is.
+The frame's waits (2026-12-06, who-woke table in the profile with `NXRT_COUNT=1`). The game thread (82) is blocked about 7.5 ms
+a frame in a 0.9 ms timed wait it repeats (UE's main loop, five frames below nnMain) until thread 115 signals it once a frame.
+115 waits for the render thread (110) and then for the flip thread (114), which follows the vsync thread (113). The render
+thread sleeps about 7.7 ms a frame in nvnWindowAcquireTexture (the 60 Hz grid, a swap chain of two). None of these waits is the
+limit. A 120 Hz vsync event (`NXRT_VSYNC_NS=8333333`, session vs1) and late presents shown at once (`NXRT_NVN_LATE_NOW=1`,
+session late1: the acquire wait drops to about 1 ms) both leave the fps where it was: the wait moves, and the frame is the game
+and render threads' own work. The translation thread is idle 70 % of the time.

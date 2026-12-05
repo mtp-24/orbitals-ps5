@@ -70,6 +70,21 @@ static void cnt_report(FILE* f, unsigned long long frames){
   for(int k=0;k<3 && top3[k]>=0;k++){ const ThreadCount* t=&g_tc[top3[k]]; unsigned s=(unsigned)(t->id%CNT_T);
     fprintf(f,"  of these, thread %llu (game samples %u, %s): lock found held %.1f, waited %.3f ms; woken %.1f, wake to running %.3f ms\n",
             (unsigned long long)t->id,t->game,k? "next busiest" : "the busiest",c.t_busy[s]/fr,c.t_busy_ns[s]/fr/1e6,c.t_woken[s]/fr,c.t_wake_ns[s]/fr/1e6); }
+  /* every thread in the table, by id (at most 48), its 6 pairs with the most blocked time: the busiest threads' waits lead
+     to others' (a thread woken once a frame decides when the frame goes on) */
+  u64 ids[48]; int nid=0; u32 nw0=sizeof c.wk/sizeof *c.wk;
+  for(u32 i=0;i<nw0;i++){ if(!c.wk[i].n) continue; int j=0; while(j<nid && ids[j]!=c.wk[i].id) j++;
+    if(j==nid && nid<48){ int q=nid++; while(q>0 && ids[q-1]>c.wk[i].id){ ids[q]=ids[q-1]; q--; } ids[q]=c.wk[i].id; } }
+  for(int k=0;k<nid;k++){ u64 id=ids[k]; int best[6]; int nb=0; u32 nw=nw0;
+    for(u32 i=0;i<nw;i++){ if(!c.wk[i].n || c.wk[i].id!=id) continue;   /* the 6 with the most blocked time, most first */
+      int j;
+      if(nb<6) j=nb++; else if(c.wk[best[5]].blocked_ns<c.wk[i].blocked_ns) j=5; else continue;
+      best[j]=(int)i; for(;j>0 && c.wk[best[j]].blocked_ns>c.wk[best[j-1]].blocked_ns;j--){ int x=best[j]; best[j]=best[j-1]; best[j-1]=x; } }
+    if(nb) fprintf(f,"  thread %llu woken by (blocked ms a frame, wakes a frame, wake to running us each; its svc and return address <- the waker):\n",(unsigned long long)id);
+    for(int j=0;j<nb;j++){ const typeof(c.wk[0])* e=&c.wk[best[j]];
+      fprintf(f,"    %6.3f ms %5.2f %6.1f us  svc 0x%x lr %llx <- %s %llu svc 0x%x %s %llx\n",e->blocked_ns/fr/1e6,e->n/fr,e->wake_ns/1e3/e->n,e->svc,(unsigned long long)e->lr,
+              e->wid==~0ull? "timeout" : e->wid? "thread" : "runtime",e->wid==~0ull? 0ull : (unsigned long long)e->wid,e->wsvc,e->wid==~0ull? "asked ns" : e->wid? "lr" : "at",(unsigned long long)e->wlr); } }
+  if(c.wk_lost) fprintf(f,"  (who-woke table full: %.1f wakes a frame not counted)\n",c.wk_lost/fr);
   fprintf(f,"  GPU waits: %.1f a frame, %.3f ms; of 1.5 ms or more %.2f a frame, %.3f ms\n",c.gpuw_n/fr,c.gpuw_ns/fr/1e6,c.gpuw_long/fr,c.gpuw_long_ns/fr/1e6); }
 /* the focus thread: a host thread of the runtime the profile follows on its own (the NVN translation thread registers itself:
    hle_nvn.c aq_main), with its runtime offsets apart */
@@ -193,7 +208,11 @@ static void* prof_thread(void* arg){
   for(;;){
     plat_sleep_ns(TICK_NS);
     int n=kernel_threads(th,THREADS);
+    /* NXRT_PROF_FOCUS=<guest thread id>: that thread's host thread is the focus thread instead of the NVN translation
+       thread (its runtime time and its host waits by caller: where a game thread blocks inside the runtime) */
+    static long long focus_id=-2; if(focus_id==-2){ const char* e=getenv("NXRT_PROF_FOCUS"); focus_id= e? atoll(e) : -1; }
     for(int i=0;i<n;i++){ KThread* t=th[i]; if(!t || t->state!=1) continue;
+      if(focus_id>=0 && t->id==(u64)focus_id && t->host) g_focus=t->host;
       ThreadCount* tc=&g_tc[i];
       if(!tc->ticks){ tc->id=t->id; snprintf(tc->name,sizeof tc->name,"%s",t->name); }
       tc->ticks++;

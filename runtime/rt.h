@@ -225,6 +225,7 @@ struct KThread {
   const char* wait_name; i64 wait_timeout;
   u64 cpu_ns0;
   u64 wake_ns;                 /* when it was woken (NXRT_COUNT: wake-to-run time) */
+  u64 wait0_ns, waker_id, waker_lr; u32 waker_svc;   /* NXRT_COUNT: when the wait blocked, and who woke it (cnt_ps5.h wk) */
   int is_main;
   void* jmpbuf;
   u64 sleep_lr, sleep_n, sleep_x[31];   /* for threads.txt: catches SleepThread polling loops */
